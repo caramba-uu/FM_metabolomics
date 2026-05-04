@@ -22,16 +22,14 @@ The analysis uses targeted metabolomics to characterize serum metabolite profile
 
 The `GLORIA_metabolomics_analysis.Rmd` script runs the full analysis in the following order:
 
-1.  **Data loading** — metadata, compound IDs, C18 feature data, HILIC (TraceFinder) data
+1.  **Data loading** — metadata, compound IDs, mass spectrometry feature data (extracted from TraceFinder)
 2.  **Feature identification** — matching features to a compound library by m/z and retention time
 3.  **Quality control** — internal standard plots, batch normalization (median normalization)
-4.  **Data integration** — combining C18 and HILIC data; excluding overlapping compounds
-5.  **Linear regression** — age- and BMI-adjusted models for FM vs. HC, FM severity (ANOVA + pairwise), and IgG+SGC% groups
+4.  **PLS-DA** — cross-validated PLS-DA models (FM/HC, FM mild/severe, low/high IgG+SGC%) with permutation testing
+5.  **Linear regression** — age- and BMI-adjusted models for FM vs. HC
 6.  **Spearman correlations** — metabolites correlated with clinical parameters (VAS, FIQ, HAD, SF-36, PPT, CPM, PSQI, IgG+SGC%, etc.)
-7.  **PLS-DA** — cross-validated PLS-DA models (FM/HC, FM mild/severe, low/high IgG+SGC%) with permutation testing
-8.  **Tryptophan pathway ratios** — Kyn/Trp, QuinA/Kyn, 5-HTrp/Trp, Ind/Trp
-9.  **Pathway analysis** — visualization of MetaboAnalyst pathway enrichment results
-10. **Figures and tables** — publication-ready output
+7.  **Tryptophan pathway ratios** — Kyn/Trp, 5-HTrp/Trp, Ind/Trp
+8.  **Pathway analysis** — visualization of MetaboAnalyst pathway enrichment results
 
 ## Requirements
 
@@ -56,14 +54,14 @@ Raw and processed data files are not included in this repository as they contain
 | Parameter | Description |
 |------------------------------------|------------------------------------|
 | `metaData` | GLORIA master metadata file (`.xlsx`) |
-| `filteredSamples` | List of samples excluded due to missing metadata (`.csv`) |
+| `filteredSamples` | List of samples excluded due to exclusion criteria (`.csv`) |
 | `PSQI` | PSQI sleep scores (`.xlsx`) |
-| `featData` | Batch-normalized C18 feature matrix (`.csv`) |
+| `featData` | Batch-normalized RPLC feature matrix (`.csv`) |
 | `C18ID` | C18 compound reference list with functional annotation (`.xlsx`) |
 | `HILICID` | HILIC compound library (`.xlsx`) |
-| `TFdt` | TraceFinder HILIC quantification data (`.xlsx`) |
-| `featID` | Pre-matched C18 feature–compound pairs (`.csv`) |
-| `funcAnn` | Functional annotation table (`.xlsx`) |
+| `TFdt` | HILIC feature data (`.xlsx`) |
+| `featID` | Additional IDs (`.csv`) |
+| `funcAnn` | Manual annotation table (`.xlsx`) |
 
 ## Output
 
