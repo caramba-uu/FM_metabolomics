@@ -1,0 +1,3222 @@
+---
+title: "C18 (metabolomics) pain"
+author: "Jenny Jakobsson"
+date: "2024-05-31"
+output:
+  html_document:
+    df_print: paged
+params: 
+  workingDir: '~/Documents/Projekt/GLORIA_metabolomics/'
+  functions: 'code/jenny_pain_metabolomics/functions_C18.R'
+  dataDir: 'data/'
+  metaData: 'metadata/GLORIA_master_updated_31052022.xlsx'
+  filteredSamples: 'metadata/filtered_samples.csv'
+  PSQI: 'metadata/GLORIA symtom till OLINK.xlsx'
+  featData: 'feat_data/batch_median_no_loess_norm_data_cov50.csv'
+  HILICID: 'ID/HILIC_Library_Results_Serum_manual_check.xlsx'
+  C18ID: 'ID/C18 Metabolomics - Reference compounds in serum.xlsx'
+  TFdt: 'TraceFinder/FM_RERUN_240912.xlsx'
+  funcAnn: 'ID/C18 Metabolomics_function_annotation.xlsx'
+  featID: 'results/ID/found_ID.csv'
+  outputDir: 'results/'
+---
+
+```{r}
+# Session info
+# R version
+
+# Adjusted or not?
+adjusted <- 1
+
+library(xml2)
+library(tidyverse)
+library(ggplot2)
+library(readxl)
+library(writexl)
+library(stringr)
+library(car)
+library(emmeans)
+library(mixOmics)
+library(pvclust)
+library(ComplexHeatmap)
+library(Hmisc)
+library(colorRamp2)
+library(ggpubr)
+library(plotly)
+library(ggrepel)
+library(ropls)
+library(pROC)
+source(paste0(params$workingDir, params$functions))
+source(paste0(params$workingDir, "code/jenny_pain_metabolomics/func_holdouts.R"))
+
+set.seed(240902)
+```
+
+# Read files
+## Metadata
+```{r}
+metadata <- as.data.frame(read_xlsx(
+  paste0(
+    params$workingDir,
+    params$dataDir,
+    params$metaData
+  )
+))
+PSQI <- as.data.frame(read_xlsx(
+  paste0(
+    params$workingDir,
+    params$dataDir,
+    params$PSQI
+  ))) %>% dplyr::rename("Kod" = code) %>% dplyr::mutate(PSQI = as.numeric(PSQI)) %>% dplyr::select(Kod, PSQI)
+metadata <- left_join(metadata, PSQI, by = "Kod")
+metadata$Filename <- NA
+metadata[metadata$Kod <300, "Filename"] <- paste0("FMGL", unlist(metadata[metadata$Kod <300, "Kod"]))
+metadata[metadata$Kod >=300, "Filename"] <- paste0("HCGL", unlist(metadata[metadata$Kod >=300, "Kod"]))
+metadata <- metadata %>% dplyr::mutate(new_CPM_score = as.numeric(CPM_score))
+
+
+metadata <-
+  metadata %>% dplyr::rename(
+    "IgG+SGC%" = `% SGC+ full_dataset`,
+    "CPM" = new_CPM_score,
+    "Tender points" = `Tender points`,
+    "Pain duration" = Pain_dur_months,
+    "FM duration" = FM_dur_months,
+    "VAS now" = VASnow,
+    "VAS avg" = VASavr,
+    "VAS max" = VASmax,
+    "VAS min" = VASmin,
+    "FIQ" = FIQ_tot,
+    "MFI GF" = MFI_gen,
+    "HAD A" = HAD_A,
+    "HAD D" = HAD_D,
+    "SF36_PF" = SF_36PF,
+    "SF36_SF" = SF36__SF,
+    "PPT avg" = PPTavr
+  )
+metadata_cleaned <- metadata %>% dplyr::select(
+  Filename,
+  FM1_HC0,
+  Age,
+  `Pain duration`,
+  `FM duration`,
+  `Tender points`,
+  BMI,
+  `VAS now`,
+  `VAS avg`,
+  `VAS max`,
+  `VAS min`,
+  FIQ,
+  `HAD A`,
+  `HAD D`,
+  `MFI GF`,
+  SF36_PCS,
+  SF36_MCS,
+  SF36_GH,
+  SF36_PF,
+  SF36_RP,
+  SF36_RE,
+  SF36_SF,
+  SF36_BP,
+  SF36_MH,
+  SF36_VT,
+  PSQI,
+  `PPT avg`,
+  CPM,
+  `IgG+SGC%`,
+  VASavg_max_FIQ_2clusters
+) %>% dplyr::rename(
+  `FM mild or severe` = VASavg_max_FIQ_2clusters
+)
+names(metadata_cleaned) <-
+  str_replace_all(names(metadata_cleaned), "SF36_", "SF-36 ")
+
+metadata_cleaned$`High or low IgG+SGC%` <- NA
+metadata_cleaned[metadata_cleaned$`IgG+SGC%` >= 50, "High or low IgG+SGC%"] <- "High"
+metadata_cleaned[metadata_cleaned$`IgG+SGC%` < 50, "High or low IgG+SGC%"] <- "Low"
+
+metadata_reformat <- metadata %>% dplyr::select(
+    Filename,
+    VASavg_max_FIQ_2clusters,
+    FM1_HC0,
+    Age,
+    `Pain duration`,
+    `FM duration`,
+    `Tender points`,
+    BMI,
+    `VAS now`,
+    `VAS avg`,
+    `VAS max`,
+    `VAS min`,
+    FIQ,
+    `HAD A`,
+    `HAD D`,
+    `MFI GF`,
+    SF36_PCS, # Summary of the physical component
+    SF36_MCS, # Summary of the mental component
+    SF36_GH, # General health
+    SF36_PF, # Physical functioning
+    SF36_RP, # Physical role functioning/role-functioning physical
+    SF36_RE, # Emotional role functioning/role-functioning emotional
+    SF36_SF, # Social functioning
+    SF36_BP, # Bodily pain
+    SF36_MH, # Mental health
+    SF36_VT, # Vitality
+    PSQI,
+    `IgG+SGC%`,
+    `PPT avg`,
+    CPM
+    )
+names(metadata_reformat) <- str_replace_all(names(metadata_reformat), "SF36_", "SF-36 ")
+rownames(metadata_reformat) <- metadata_reformat$Filename # All individuals
+```
+
+## ID
+### HILIC
+```{r}
+HILIC_IDs <- read_xlsx(path = paste0(params$workingDir, params$dataDir, params$HILICID), sheet = "Present in serum (EIMS w5)")
+HILIC_IDs$FeatureIndex <- HILIC_IDs$Metabolite
+HILIC_IDs <- HILIC_IDs %>% dplyr::rename("Compound" = Metabolite)
+
+# Rename to match other IDs
+HILIC_IDs[HILIC_IDs$Compound == "Kynurenic Acid", "Compound"] <- "Kynurenic acid"
+HILIC_IDs[HILIC_IDs$Compound == "L-Glutamic Acid", "Compound"] <- "L-Glutamic acid"
+HILIC_IDs[HILIC_IDs$Compound == "Aspartate (L-Aspartic Acid)", "Compound"] <- "L-Aspartic acid"
+HILIC_IDs[HILIC_IDs$Compound == "γ-Aminobutyric Acid (GABA)", "Compound"] <- "Gamma-Aminobutyric Acid (GABA)"
+HILIC_IDs[HILIC_IDs$Compound == "Asymmetric Dimethyl Arginine (ADMA)", "Compound"] <- "Asymmetric Dimethyl Arginine"
+```
+
+
+### C18
+```{r}
+C18_IDs <-
+  read_xlsx(
+    path = paste0(params$workingDir, params$dataDir, params$funcAnn),
+    sheet = "SERUM_LIST_CLEANED_UP"
+  ) %>% dplyr::select(
+    Compound,
+    Formula,
+    `m/z`,
+    `RT (min)`,
+    Adduct,
+    `Comment Henrik`,
+    `Which library/group`,
+    Abbreviation,
+    `Database links`,
+    Class,
+    Function
+  ) %>% dplyr::mutate(rt = 60 * as.numeric(`RT (min)`))
+
+# Rename to match other IDs
+C18_IDs[C18_IDs$Compound == "N-ACETYLTRYPTOPHAN", "Compound"] <- "N-Acetyltryptophan"
+C18_IDs[C18_IDs$Compound == "INDOLE-3-METHYL ACETATE", "Compound"] <- "Indole-3-methyl acetate"
+C18_IDs[C18_IDs$Compound == "4-Hydroxyproline (Cis & Trans forms)", "Compound"] <- "4-Hydroxyproline"
+C18_IDs[C18_IDs$Compound == "indole-3-propionic acid", "Compound"] <- "Indole-3-propionic acid"
+C18_IDs[C18_IDs$Compound == "Ascorbic acid", "Compound"] <- "Vitamin C"
+C18_IDs[C18_IDs$Compound == "γ-Aminobutyric acid (GABA)", "Compound"] <- "γ-Aminobutyric acid"
+C18_IDs[C18_IDs$Compound == "Testosterone + Dehydroepiandrosterone (DHEA)", "Compound"] <- "Testosterone + Dehydroepiandrosterone"
+C18_IDs[C18_IDs$Compound == "17-alpha-Hydroxyprogesterone + 11-Deoxycorticosterone", "Compound"] <- "17-Alpha-Hydroxyprogesterone + 11-Deoxycorticosterone"
+C18_IDs[C18_IDs$Compound == "4-Pyridoxic Acid", "Compound"] <- "4-Pyridoxic acid"
+C18_IDs[C18_IDs$Compound == "Glutamic Acid", "Compound"] <- "Glutamic acid"
+C18_IDs[C18_IDs$Compound == "Glycocholic Acid", "Compound"] <- "Glycocholic acid"
+C18_IDs[C18_IDs$Compound == "Guanidinoacetic Acid", "Compound"] <- "Guanidinoacetic acid"
+C18_IDs[C18_IDs$Compound == "Kynurenic Acid", "Compound"] <- "Kynurenic acid"
+C18_IDs[C18_IDs$Compound == "Murideoxycholic Acid", "Compound"] <- "Murideoxycholic acid"
+C18_IDs[C18_IDs$Compound == "Pantothenic Acid", "Compound"] <- "Pantothenic acid"
+C18_IDs[C18_IDs$Compound == "Taurochenodeoxycholic Acid", "Compound"] <- "Taurochenodeoxycholic acid"
+```
+
+## C18 processed data
+
+### ID:d features
+```{r}
+# Feat IDs
+C18_IDd_feats <- read.csv(file=paste0(params$workingDir, params$featID)) %>% dplyr::select(-X)
+
+# Rename compounds to match other IDs
+C18_IDd_feats[C18_IDd_feats$Compound == "N-ACETYLTRYPTOPHAN", "Compound"] <- "N-Acetyltryptophan"
+C18_IDd_feats[C18_IDd_feats$Compound == "INDOLE-3-METHYL ACETATE", "Compound"] <- "Indole-3-methyl acetate"
+C18_IDd_feats[C18_IDd_feats$Compound == "4-Hydroxyproline (Cis & Trans forms)", "Compound"] <- "4-Hydroxyproline"
+C18_IDd_feats[C18_IDd_feats$Compound == "indole-3-propionic acid", "Compound"] <- "Indole-3-propionic acid"
+C18_IDd_feats[C18_IDd_feats$Compound == "Vitamin C (ascorbic acid)", "Compound"] <- "Vitamin C"
+C18_IDd_feats[C18_IDd_feats$Compound == "γ-Aminobutyric acid (GABA)", "Compound"] <- "γ-Aminobutyric acid"
+C18_IDd_feats[C18_IDd_feats$Compound == "Testosterone + Dehydroepiandrosterone (DHEA)", "Compound"] <- "Testosterone + Dehydroepiandrosterone"
+C18_IDd_feats[C18_IDd_feats$Compound == "17-alpha-Hydroxyprogesterone + 11-Deoxycorticosterone", "Compound"] <- "17-Alpha-Hydroxyprogesterone + 11-Deoxycorticosterone"
+C18_IDd_feats[C18_IDd_feats$Compound == "4-Pyridoxic Acid", "Compound"] <- "4-Pyridoxic acid"
+C18_IDd_feats[C18_IDd_feats$Compound == "Glutamic Acid", "Compound"] <- "Glutamic acid"
+C18_IDd_feats[C18_IDd_feats$Compound == "Glycocholic Acid", "Compound"] <- "Glycocholic acid"
+C18_IDd_feats[C18_IDd_feats$Compound == "Guanidinoacetic Acid", "Compound"] <- "Guanidinoacetic acid"
+C18_IDd_feats[C18_IDd_feats$Compound == "Kynurenic Acid", "Compound"] <- "Kynurenic acid"
+C18_IDd_feats[C18_IDd_feats$Compound == "Murideoxycholic Acid", "Compound"] <- "Murideoxycholic acid"
+C18_IDd_feats[C18_IDd_feats$Compound == "Pantothenic Acid", "Compound"] <- "Pantothenic acid"
+C18_IDd_feats[C18_IDd_feats$Compound == "Taurochenodeoxycholic Acid", "Compound"] <- "Taurochenodeoxycholic acid"
+
+
+# Filter out features with coverage 0 or peptides
+C18_IDd_feats <- C18_IDd_feats %>% dplyr::filter(cov_FM > 0 & Compound %in% C18_IDs$Compound)
+
+
+# GCDCA = feat3524
+# GCA = feat3655
+# GDCA = feat4022
+# GHCA = feat12811
+# GHDCA + GUDCA = feat3795
+# TCDCA = feat12739
+# TDCA = feat2695
+# Biliverdin = feat3081
+# The bile acids and some compounds needs to be selected manually
+
+C18_IDd_feats_filt <-
+  C18_IDd_feats[-c(
+    which(
+      !C18_IDd_feats$FeatureIndex == "feat12739" &
+        C18_IDd_feats$Compound == "Taurochenodeoxycholic acid"
+    ),
+    which(
+      !C18_IDd_feats$FeatureIndex == "feat2695" &
+        C18_IDd_feats$Compound == "Taurocholic acid"
+    ),
+    which(
+      !C18_IDd_feats$FeatureIndex == "feat2695" &
+        C18_IDd_feats$Compound == "Taurodeoxycholic acid"
+    ),
+    which(
+      !C18_IDd_feats$FeatureIndex == "feat3655" &
+        C18_IDd_feats$Compound == "Glycocholic acid"
+    ),
+    which(
+      !C18_IDd_feats$FeatureIndex == "feat4022" &
+        C18_IDd_feats$Compound == "Glycodeoxycholic acid"
+    ),
+    which(
+      !C18_IDd_feats$FeatureIndex == "feat12811" &
+        C18_IDd_feats$Compound == "Glycohyocholic acid"
+    ),
+    which(
+      !C18_IDd_feats$FeatureIndex == "feat8269" &
+        C18_IDd_feats$Compound == "Aldosterone"
+    ),
+    which(
+      !C18_IDd_feats$FeatureIndex == "feat3795" &
+        C18_IDd_feats$Compound == "Glycoursodeoxycholic acid"
+    )
+  ),]
+
+
+# Filter the rest on coverage and retention time
+C18_IDd_feats_filt <- C18_IDd_feats_filt %>% dplyr::group_by(Compound) %>% dplyr::filter(cov_FM == max(cov_FM)) # First: filter by coverage
+C18_IDd_feats_filt <- C18_IDd_feats_filt %>% dplyr::group_by(Compound) %>% dplyr::filter(abs(rt_diff) == min(abs(rt_diff))) # Second: filter on retention time
+
+# Save ID info
+IDs_not_found <- C18_IDs %>% dplyr::filter(!Compound %in% C18_IDd_feats_filt$Compound)
+IDs_not_found <- IDs_not_found[-grep("IS:", IDs_not_found$Compound), ]
+
+IDs_low_coverage <- C18_IDd_feats_filt %>% dplyr::filter(cov_FM < 70)
+
+write_xlsx(list("All IDs found" = C18_IDd_feats_filt, "IDs with coverage < 70%" = IDs_low_coverage, "IDs not found" = IDs_not_found), path = paste0(params$workingDir, params$outputDir, "ID/ID_summary_results.xlsx"))
+
+# Analyse only features with coverage of at least 70%
+C18_IDd_feats_filt <- C18_IDd_feats_filt %>% dplyr::filter(cov_FM > 70)
+C18_IDd_feat_filt_IDs <- left_join(C18_IDd_feats_filt, C18_IDs %>% dplyr::select(Compound, Abbreviation, Class, Function, `Database links`), by="Compound")
+C18_IDd_feat_filt <-
+  C18_IDd_feat_filt_IDs %>% dplyr::select(
+    FeatureIndex,
+    Compound,
+    Abbreviation,
+    Class,
+    Function,
+    cov_FM,
+    CV_w1,
+    mz_theo,
+    rt_theo,
+    ppm_diff,
+    rt_diff,
+    Adduct,
+    `Database.links`
+  )
+
+
+# Create a double feature for GUDCA and GHDCA
+C18_IDd_feat_filt <- C18_IDd_feat_filt[-which(C18_IDd_feat_filt$FeatureIndex == "feat3795" & C18_IDd_feat_filt$Compound == "Glycohyodeoxycholic acid"),]
+
+# Check so that features and IDs are unique
+double_feat <- (as.data.frame(table(C18_IDd_feat_filt$FeatureIndex)) %>% dplyr::filter(Freq>1))$Var1
+double_comp <- (as.data.frame(table(C18_IDd_feat_filt$Compound)) %>% dplyr::filter(Freq>1))$Var1
+
+check_df <- C18_IDd_feat_filt %>% dplyr::filter(FeatureIndex %in% double_feat | Compound %in% double_comp)
+```
+
+### Find additional metabolites with ppm error up to 9
+```{r}
+C18_feat_info <- read.csv(file = paste0(params$workingDir, params$dataDir, "feat_data/feat_info.csv")) %>% dplyr::select(-X)
+rownames(C18_feat_info) <- C18_feat_info$FeatureIndex
+C18_all_cov_CV_info <- read.csv(file = paste0(params$workingDir, params$dataDir, "feat_data/coverage_CV.csv")) %>% dplyr::select(-X)
+
+internalSpikes <- function(data, spikeData, mz_tol, RT_tol) {
+  intSpikeID <- matrix(nrow = 0, ncol = 2) # Internal spike IDs
+  colnames(intSpikeID) <- c('dt ID', 'spikeData ID')
+
+  for (i in 1:nrow(data)) {
+    for (j in 1:nrow(spikeData)) {
+      if (abs(data$rt_cf[i] - spikeData$rt[j]) < RT_tol &&
+          abs(data$mz_cf[i] - spikeData$mz[j]) <= ppmCal(spikeData$mz[j], mz_tol)) {
+        intSpikeID <- rbind(intSpikeID, c(rownames(data)[i], j))
+      }
+    }
+  }
+  return(intSpikeID)
+}
+
+
+C18_featID <- internalSpikes(
+  data = C18_feat_info %>% dplyr::select(FeatureIndex, mz_cf, rt_cf),
+  spikeData = C18_IDs %>% dplyr::select(`m/z`, rt) %>% dplyr::rename("mz" = `m/z`),
+  mz_tol = 9,
+  RT_tol = 20
+)
+
+C18_feat_info$dt.ID <- rownames(C18_feat_info)
+C18_IDs$spikeData.ID <- rownames(C18_IDs)
+QA_ID_found <- data.frame(C18_featID) %>%
+ left_join(C18_feat_info, by = "dt.ID") %>%
+ left_join(C18_IDs %>% dplyr::rename("mz_theo" = `m/z`, "rt_theo" = rt),
+           by = "spikeData.ID") %>%
+ dplyr::select(-dt.ID, -spikeData.ID) %>% dplyr::mutate(ppm_diff = ppm_new(mz_theo, mz_cf), rt_diff = rt_cf - rt_theo)
+QA_ID_found <- left_join(QA_ID_found, C18_all_cov_CV_info, by="FeatureIndex")
+
+QA_ID_found <- QA_ID_found %>% dplyr::group_by(Compound) %>% dplyr::filter(cov_FM == max(cov_FM)) # First: filter by coverage
+QA_ID_found <- QA_ID_found %>% dplyr::group_by(Compound) %>% dplyr::filter(abs(rt_diff) == min(abs(rt_diff))) # Second: filter on retention time
+QA_ID_found <- QA_ID_found %>% dplyr::filter(cov_FM > 70)
+QA_ID_found[!QA_ID_found$FeatureIndex %in% C18_IDd_feat_filt$FeatureIndex,]
+new_IDs_C18 <- QA_ID_found %>% dplyr::filter(Compound %in% c("Glycine", "PE 15:0-18:1", "Quinolinic acid", "N-Alpha-Acetyllysine")) # The new identified metabolites with ppm error of 9
+
+write.csv(new_IDs_C18, file = paste0(params$workingDir, params$outputDir, "ID/Additional_IDs.csv"))
+
+C18_IDd_feat_filt <- rbind(C18_IDd_feat_filt, new_IDs_C18 %>% dplyr::select(FeatureIndex, Compound, Abbreviation, Class, Function, cov_FM, CV_w1, mz_theo, rt_theo, ppm_diff, rt_diff, Adduct, `Database links`))
+```
+
+## Get feat data with IDs
+
+```{r}
+# Read feat data
+C18_feat_data <- read.csv(file=paste0(params$workingDir, params$dataDir, params$featData)) %>% dplyr::select(-X)
+rownames(C18_feat_data) <- C18_feat_data$Filename
+# Filter only IDd data
+C18_feat_ID_data <- C18_feat_data[,which(names(C18_feat_data) %in% c(C18_IDd_feat_filt$FeatureIndex, "Filename", "Batch"))]
+
+num_C18comp <- length(C18_IDd_feat_filt$FeatureIndex)
+
+C18_feat_ID_data <- C18_feat_ID_data %>% dplyr::select(c(names(C18_feat_ID_data)[which(!names(C18_feat_ID_data) %in% c("Filename", "Batch"))]), names(C18_feat_ID_data)[which(names(C18_feat_ID_data) %in% c("Filename", "Batch"))])
+
+# Rename columns to names instead of featureindex
+for (i in 1:(dim(C18_feat_ID_data)[2] - 2)) {
+  colnames(C18_feat_ID_data)[i] <- C18_IDd_feat_filt[C18_IDd_feat_filt$FeatureIndex == colnames(C18_feat_ID_data)[i], "Compound"]
+}
+```
+
+## HILIC data
+Cov and CV is calculated on all individuals to match C18
+
+```{r}
+TF_dt <- read_xlsx(path = paste0(params$workingDir, params$dataDir, params$TFdt))
+# Rename metabolites
+TF_dt[TF_dt$Compound == "Kynurenic Acid", "Compound"] <- "Kynurenic acid"
+TF_dt[TF_dt$Compound == "L-Glutamic Acid", "Compound"] <-"L-Glutamic acid"
+TF_dt[TF_dt$Compound == "Aspartate (L-Aspartic Acid)", "Compound"] <-"L-Aspartic acid"
+TF_dt[TF_dt$Compound == "Corticosterone", "Compound"] <-"Cortexolone + Corticosterone"
+TF_dt[TF_dt$Compound == "1-Methylhistamine Dihydrochloride", "Compound"] <- "1-Methylhistamine"
+TF_dt[TF_dt$Compound == "Asymmetric Dimethyl Arginine", "Compound"] <- "Asymmetric Dimethylarginine"
+
+
+# Reformat data frame to get data as columns
+TF_dt_reform_dt <- TF_dt %>% pivot_wider(id_cols=Filename, names_from=Compound, values_from = Area)
+TF_dt_reform_dt[TF_dt_reform_dt == "N/F"] <- NA
+TF_dt_reform_dt[TF_dt_reform_dt == "N/A"] <- NA
+TF_dt_reform <- TF_dt_reform_dt[grep("GL", TF_dt_reform_dt$Filename),]
+
+# Add batch data 
+TF_dt_reform_joined <- left_join(TF_dt_reform, C18_feat_data %>% dplyr::select(Filename,Batch), by="Filename")
+rownames(TF_dt_reform_joined) <- TF_dt_reform_joined$Filename
+TF_dt_reform2 <-
+  TF_dt_reform_joined %>% dplyr::select(c(names(TF_dt_reform_joined)[which(!names(TF_dt_reform_joined) %in% c("Filename", "Batch"))]),
+                                        names(TF_dt_reform_joined)[which(names(TF_dt_reform_joined) %in% c("Filename", "Batch"))])
+
+# Log2 transform
+TF_dt_reform2[, 1:(dim(TF_dt_reform2)[2]-2)] <-
+  apply(TF_dt_reform2[, 1:(dim(TF_dt_reform2)[2]-2)], 2, function(x)
+    log2(as.numeric(x)))
+
+# Calculate coverage and CV
+cv_dt <-
+  apply(TF_dt_reform_dt[grep("QCBP", TF_dt_reform_dt$Filename), -1], 2, function(x) {
+    return((sd(as.numeric(x), na.rm = TRUE) / mean(as.numeric(x), na.rm = TRUE)) * 100)
+  }
+    )
+cv_dt <- as.data.frame(cv_dt)
+cv_dt$Compound <- rownames(cv_dt)
+coverage <-
+  apply(TF_dt_reform2[, 1:(dim(TF_dt_reform2)[2]-2)], 2, function(x) {
+    return(100*sum(!is.na(x))/dim(TF_dt_reform2)[1])
+  }
+    )
+covdt_HILIC <- as.data.frame(coverage)
+covdt_HILIC$Compound <- rownames(covdt_HILIC)
+cov_cv <- full_join(covdt_HILIC, cv_dt, by = "Compound")
+
+# Remove bad data (or duplicated from C18) and IS
+IS <- grep("IS: ", names(TF_dt_reform2), value = T)
+bad_data <- unique(c(covdt_HILIC[covdt_HILIC$coverage<70, "Compound"],
+              "1-Methyladenosine",
+              "1-Phenylethanol",
+              "2-Aminophenol",
+              "2',4'-Dihydroxyacetophenone",
+              "2-Aminoisobutyric Acid",
+              "3-Methoxytyrosine",
+              "3-Methylindole",
+              "4-Acetamidobutyric Acid",
+              "4-Pyridoxic Acid",
+              "7-Dehydrocholesterol",
+              "Biliverdin",
+              "Bis(2-Ethylhexyl)Phthalate",
+              "Cortisol",
+              "Cortisone",
+              "Deoxyguanosine",
+              "Ethanolamine",
+              "Guanosine",
+              "Hippuric Acid",
+              "Homocysteine",
+              "Hydroquinone",
+              "Indole-3-Ethanol",
+              "Methylthioadenosine",
+              "N-Acetylglucosamine",
+              "N-Acetylmannosamine and N-Acetylgalactosamine",
+              "N-Acetylphenylalanine",
+              "N-Acetylserotonin",
+              "N-Acetyltryptophan",
+              "N-Methylaspartic acid",
+              "Phenylacetaldehyde",
+              "Phosphocreatine",
+              "Pregnenolone Sulfate",
+              "Prenol",
+              "Pyridoxine",
+              "S-Adenosylhomocysteine",
+              "Spermidine",
+              "Taurocholic Acid",
+              "Thymine",
+              "Tyrosine",
+              "Theophylline, Theobromine, Paraxanthine",
+              "Thyroxine",
+              "Trans-Cinnamaldehyde",
+              "Xanthurenic acid",
+              "Gamma-Aminobutyric Acid (GABA)" # Cannot be separated from isomers and isobutyric isomers
+              ))
+double_check <-
+  c(
+    "Indole-3-Acetic acid",
+    "Indole-3-Propionic Acid and Indole-3-Methyl Acetic acid",
+    "N-Alpha-Acetyllysine",
+    "Orotic Acid"
+  )
+HILICdt <- TF_dt_reform2 %>% dplyr::select(-all_of(c(bad_data, double_check, IS)))
+rownames(HILICdt) <- HILICdt$Filename
+
+# Rename Valine, choose [M+2Na-H] adduct instead
+HILICdt <-
+  HILICdt %>% dplyr::select(-Valine) %>% dplyr::rename(
+    "Valine" = `Valine [M+2Na-H]`
+  )
+num_HILICcomp <- dim(HILICdt)[2] - 2
+
+# Batch normalization
+HILICdt_norm <- median_norm(HILICdt, range = 1:num_HILICcomp)
+```
+
+### HILIC summarization stats
+```{r}
+TF_HILIC_reform <-
+  TF_dt %>% dplyr::select(-RT) %>% dplyr::filter(!Compound %in% c("Valine", "N-Methylaspartic acid", "Prenol", "Spermine"))
+TF_HILIC_reform[TF_HILIC_reform$Compound == "Valine [M+2Na-H]", "Compound"] <-
+  "Valine"
+HILIC_stats <-
+  left_join(TF_HILIC_reform, HILIC_IDs %>% dplyr::select(Compound, RT, Adduct), by = "Compound")
+HILIC_stats <-
+  HILIC_stats %>% dplyr::filter(Filename %in% metadata_reformat[metadata_reformat$BMI < 28, "Filename"]) %>% dplyr::mutate(
+    "ppm_diff" = as.numeric(str_split_fixed(`m/z (Delta)`, "\\ \\(ppm", 2)[, 1]),
+    "rt_diff" = 60 * (as.numeric(RT) - as.numeric(`Actual RT`))
+  ) %>% group_by(Compound) %>% summarise(
+    "mean_ppm_diff" = mean(ppm_diff, na.rm = T),
+    "mean_rt_diff" = mean(rt_diff, na.rm = T)
+  )
+HILIC_stats <-
+  left_join(
+    HILIC_stats,
+    HILIC_IDs %>% dplyr::select(Compound, Abbreviation, `mz Pos`, RT, Class, Function, `Database links`, Adduct, `Comment on peak in serum`)
+  ) %>% dplyr::left_join(cov_cv, by = "Compound") %>% dplyr::select(Compound,
+                                                                    Abbreviation,
+                                                                    Class,
+                                                                    Function,
+                                                                    coverage,
+                                                                    cv_dt,
+                                                                    `mz Pos`,
+                                                                    RT,
+                                                                    mean_ppm_diff,
+                                                                    mean_rt_diff,
+                                                                    Adduct,
+                                                                    `Database links`,
+                                                                    `Comment on peak in serum`)
+
+```
+
+# Combine C18 and HILIC data
+```{r}
+exclude_C18 <- c(
+  "Arginine",
+  "Lysine",
+  "Alanine",
+  "Carnitine",
+  "Creatine",
+  "Creatinine",
+  "Threonine",
+  "Glycine",
+  "Phenylalanine",
+  "Niacinamide",
+  "N-Alpha-Acetyllysine",
+  "Proline",
+  "Serine",
+  "Ornithine",
+  "Tryptophan",
+  "Hypoxanthine",
+  "Trigonelline",
+  "Glutamine",
+  "Citrulline",
+  "Asparagine",
+  "Taurine",
+  "Kynurenic acid",
+  "Dihydrouracil",
+  "Inosine",
+  "Acetylornithine",
+  "Lauroylcarnitine",
+  "4-Hydroxyproline",
+  "Cystine",
+  "Serotonin",
+  "Aspartic acid",
+  "Glutamic acid",
+  "Kynurenine",
+  "Methionine",
+  "Leucine + Isoleucine",
+  "Pipecolic acid",
+  "Valine",
+  "Tyrosine",
+  "γ-Aminobutyric acid",
+  "Glucosamine",
+  "Dimethyl arginine (sum of Symmetric and Asymmetric)",
+  "Acetylcarnitine",
+  "Deoxycarnitine",
+  "Hexanoylcarnitine",
+  "Octanoylcarnitine",
+  "Decanoylcarnitine",
+  "Propionylcarnitine",
+  "Isovalerylcarnitine"
+)
+
+exclude_HILIC <- c(
+  bad_data,
+  double_check,
+  "Caffeine",
+  "N,N,N-Trimethyllysine",
+  "Cortexolone + Corticosterone",
+  "Acetylornithine",
+  "Trimethylamine-N-Oxide"
+)
+
+# Choose which method for duplicated IDs
+C18_feat_ID_data_filt <- C18_feat_ID_data[, -which(names(C18_feat_ID_data) %in% exclude_C18)]
+HILICdt_norm_filt <- HILICdt_norm[, -which(names(HILICdt_norm) %in% exclude_HILIC)]
+allData <-
+  full_join(C18_feat_ID_data_filt, HILICdt_norm_filt, by = c("Filename", "Batch"))
+
+allData <- left_join(allData, metadata_reformat, by="Filename")
+rownames(allData) <- allData$Filename
+allData <- allData %>% dplyr::select(c(names(C18_feat_ID_data_filt)[1:(dim(C18_feat_ID_data_filt)[2]-2)], names(HILICdt_norm_filt)[1:(dim(HILICdt_norm_filt)[2]-2)], names(metadata_reformat), "Batch"))
+
+# Filter out individuals with missing too much metadata
+filter_samples <- read.csv(file = paste0(params$workingDir, params$dataDir, params$filteredSamples))
+no_metadata <- unlist(filter_samples$no_metadata)
+imputed_BMI <- unlist(filter_samples$imputed_BMI)
+allData <- allData %>% dplyr::filter(!Filename %in% c(no_metadata,imputed_BMI))
+```
+
+# QC
+
+## HILIC 
+```{r}
+IS_HILIC_data <- TF_dt %>% dplyr::filter(Compound %in% IS & !Compound %in% covdt_HILIC[covdt_HILIC$coverage<50, "Compound"])
+IS_HILIC_data_filt <-
+  IS_HILIC_data %>% mutate(Area = as.numeric(Area),
+                          `Batch Order` = as.factor(`Batch Order`))
+
+IS_HILIC_data_filt$sample_type <- NA
+IS_HILIC_data_filt[grep("B", IS_HILIC_data_filt$Filename), "sample_type"] <- "B"
+IS_HILIC_data_filt[grep("BIS", IS_HILIC_data_filt$Filename), "sample_type"] <- "BIS"
+IS_HILIC_data_filt[grep("QCBP", IS_HILIC_data_filt$Filename), "sample_type"] <- "QCBP"
+IS_HILIC_data_filt[grep("QCP_CSF", IS_HILIC_data_filt$Filename), "sample_type"] <- "QC_CSF"
+IS_HILIC_data_filt[grep("QCES", IS_HILIC_data_filt$Filename), "sample_type"] <- "QCES"
+IS_HILIC_data_filt[grep("FMGL", IS_HILIC_data_filt$Filename), "sample_type"] <- "FM"
+IS_HILIC_data_filt[grep("HCGL", IS_HILIC_data_filt$Filename), "sample_type"] <- "HC"
+
+IS_HILIC_boxplots <-
+  ggplot(data = IS_HILIC_data_filt, aes(x = `Batch Order`,
+                                       y = log2(Area),
+                                       fill = sample_type,
+                                       text = Filename)) +
+  geom_boxplot() + theme(legend.position = "bottom") +
+  labs(title="All HILIC IS", subtitle = "Non-normalized data")
+IS_HILIC_boxplots
+
+# Normalized
+HILIC_IS <- TF_dt_reform2 %>% dplyr::select(c(all_of(IS[which(IS %in% covdt_HILIC[covdt_HILIC$coverage>=60, "Compound"])]), "Filename", "Batch")) 
+HILIC_IS_norm <- median_norm(HILIC_IS, range = 1:(dim(HILIC_IS)[2]-2))
+
+IS_HILIC_norm_data_filt <- HILIC_IS_norm  %>% pivot_longer(!c(Filename, Batch), names_to = "Compound", values_to = "Conc")
+IS_HILIC_norm_data_filt <- left_join(IS_HILIC_norm_data_filt, TF_dt %>% dplyr::filter(Compound == "IS: Alanine-d4") %>% dplyr::select(Filename, `Batch Order`))
+IS_HILIC_norm_data_filt$sample_type <- NA
+IS_HILIC_norm_data_filt[grep("B", IS_HILIC_norm_data_filt$Filename), "sample_type"] <- "B"
+IS_HILIC_norm_data_filt[grep("BIS", IS_HILIC_norm_data_filt$Filename), "sample_type"] <- "BIS"
+IS_HILIC_norm_data_filt[grep("QCBP", IS_HILIC_norm_data_filt$Filename), "sample_type"] <- "QCBP"
+IS_HILIC_norm_data_filt[grep("QCP_CSF", IS_HILIC_norm_data_filt$Filename), "sample_type"] <- "QC_CSF"
+IS_HILIC_norm_data_filt[grep("QCES", IS_HILIC_norm_data_filt$Filename), "sample_type"] <- "QCES"
+IS_HILIC_norm_data_filt[grep("FMGL", IS_HILIC_norm_data_filt$Filename), "sample_type"] <- "FM"
+IS_HILIC_norm_data_filt[grep("HCGL", IS_HILIC_norm_data_filt$Filename), "sample_type"] <- "HC"
+
+IS_HILIC_norm_boxplots <-
+  ggplot(data = IS_HILIC_norm_data_filt, aes(x = as.numeric(`Batch Order`),
+                                       y = Conc,
+                                       fill = sample_type,
+                                       text = Filename)) +
+  geom_boxplot() + theme(legend.position = "bottom",
+                         axis.text.x =element_blank(),
+                         axis.ticks.x=element_blank()) +
+  labs(title="All HILIC IS", subtitle = "Batch-normalized data, only FM and HC")
+IS_HILIC_norm_boxplots
+```
+
+
+# Metadata correlation
+
+## FM + HC
+```{r}
+metadata_filt <- metadata_reformat %>% dplyr::filter(Filename %in% allData$Filename & BMI < 28)
+
+# FM
+correlation_meta <- as.data.frame(metadata_filt)
+rownames(correlation_meta) <- correlation_meta$Filename
+correlation_meta_fm <-
+  correlation_meta %>% dplyr::filter(FM1_HC0 == "1") %>% dplyr::select(
+    Age,
+    BMI,
+    `Pain duration`,
+    `FM duration`,
+    `VAS avg`,
+    `VAS max`,
+    FIQ,
+    `HAD A`,
+    `HAD D`,
+    `SF-36 PCS`,
+    `SF-36 MCS`,
+    `MFI GF`,
+    CPM,
+    `PPT avg`,
+    `IgG+SGC%`,
+  )
+
+meta_corr_fm <- rcorr(as.matrix(correlation_meta_fm), type="spearman")
+meta_corr_fm$P[is.na(meta_corr_fm$P)] = -1
+meta_corr_fm$r[meta_corr_fm$r == 1] = 0
+
+palettelength <- 300
+myColor <- colorRampPalette(c("#2111B6", "#FFFFFF", "#b4000a"))(palettelength)
+
+myBreaks <- c(seq(-max(meta_corr_fm$r, na.rm=T), 0, length.out=ceiling(palettelength/2)+1), seq(max(meta_corr_fm$r, na.rm=T)/palettelength, max(meta_corr_fm$r, na.rm=T), length.out=floor(palettelength/2)))
+
+metadata_heatmap_FM <-
+  ComplexHeatmap::pheatmap(
+    meta_corr_fm$r,
+    column_title = "(B) FM",
+    column_title_gp = gpar(fontsize = 15, fontface = "bold"),
+    fontsize_col = gpar(fontsize = 7),
+    fontsize_row = gpar(fontsize = 7),
+    fontsize_number = gpar(fontsize = 7),
+    cluster_rows = F,
+    cluster_cols = F,
+    breaks = myBreaks,
+    color = myColor,
+    border_color = "#8E8E8E",
+    number_color = "black",
+    display_numbers = matrix(
+      ifelse(
+        meta_corr_fm$P < 0.05 &
+          meta_corr_fm$P >= 0,
+        round(meta_corr_fm$r, 2),
+        ""
+      ),
+      nrow(meta_corr_fm$P)
+    ),
+    heatmap_legend_param = list(
+      fontsize_number = 7,
+      labels_gp = gpar(fontsize = 7),
+      legend_height = unit(2, "cm"),
+      title = "r"
+    )
+  )
+
+
+# HC
+correlation_meta_hc <-
+  correlation_meta %>% dplyr::filter(FM1_HC0 == 0) %>% dplyr::select(
+    Age,
+    BMI,
+    `Pain duration`,
+    `FM duration`,
+    `VAS avg`,
+    `VAS max`,
+    FIQ,
+    `HAD A`,
+    `HAD D`,
+    `SF-36 PCS`,
+    `SF-36 MCS`,
+    `MFI GF`,
+    CPM,
+    `PPT avg`,
+    `IgG+SGC%`,
+  )
+meta_corr_hc <-
+  rcorr(as.matrix(correlation_meta_hc), type = "spearman")
+meta_corr_hc$P[is.na(meta_corr_hc$P)] = -1
+meta_corr_hc$r[meta_corr_hc$r == 1] = 0
+
+metadata_heatmap_HC <-
+  ComplexHeatmap::pheatmap(
+    meta_corr_hc$r,
+    column_title = "(A) HC",
+    column_title_gp = gpar(fontsize = 15, fontface = "bold"),
+    fontsize_col = gpar(fontsize = 7),
+    fontsize_row = gpar(fontsize = 7),
+    fontsize_number = gpar(fontsize = 7),
+    cluster_rows = F,
+    cluster_cols = F,
+    breaks = myBreaks,
+    color = myColor,
+    border_color = "#8E8E8E",
+    number_color = "black",
+    display_numbers = matrix(
+      ifelse(
+        meta_corr_hc$P < 0.05 &
+          meta_corr_hc$P >= 0,
+        round(meta_corr_hc$r, 2),
+        ""
+      ),
+      nrow(meta_corr_hc$P)
+    ),
+    heatmap_legend_param = list(
+      fontsize_number = 7,
+      labels_gp = gpar(fontsize = 7),
+      legend_height = unit(2, "cm"),
+      title = "r"
+    )
+  )
+
+save_ComplexHeatmap_png(
+  metadata_heatmap_HC,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "correlation/metadata/metadata_corr_HC.png"
+  ),
+  width = 16,
+  height = 16,
+  units = "cm",
+  res = 600
+)
+
+save_ComplexHeatmap_png(
+  metadata_heatmap_FM,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "correlation/metadata/metadata_corr_FM.png"
+  ),
+  width = 16,
+  height = 16,
+  units = "cm",
+  res = 600
+)
+
+metadata_heatmap_HC_no_legend <-
+  ComplexHeatmap::pheatmap(
+    meta_corr_hc$r,
+    column_title = "(A) HC",
+    column_title_gp = gpar(fontsize = 15, fontface = "bold"),
+    fontsize_col = gpar(fontsize = 7),
+    fontsize_row = gpar(fontsize = 7),
+    fontsize_number = gpar(fontsize = 7),
+    cluster_rows = F,
+    cluster_cols = F,
+    breaks = myBreaks,
+    color = myColor,
+    border_color = "#8E8E8E",
+    number_color = "black",
+    display_numbers = matrix(
+      ifelse(
+        meta_corr_hc$P < 0.05 &
+          meta_corr_hc$P >= 0,
+        round(meta_corr_hc$r, 2),
+        ""
+      ),
+      nrow(meta_corr_hc$P)
+    ),
+    legend = F
+  )
+
+save_ComplexHeatmap_png(
+  metadata_heatmap_HC_no_legend + metadata_heatmap_FM,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "correlation/metadata/metadata_corr_FM_HC.png"
+  ),
+  width = 25,
+  height = 14,
+  units = "cm",
+  res = 600
+)
+metadata_heatmap_FM + metadata_heatmap_HC_no_legend
+```
+
+
+
+# Metadata dataframe for publ
+
+```{r}
+# Create data frame
+metadata_df_publ <- metadata_table(metadata_df = metadata_filt, sd_or_range = "range")
+norm_distr <- list()
+for(i in 4:22){
+  norm_distr[names(metadata_filt)[i]] <- shapiro.test(metadata_filt[,i])$p.value
+}
+missing_FM <- sapply(c(
+  "Age",
+  "BMI",
+  "Pain duration",
+  "FM duration",
+  "VAS avg",
+  "VAS max",
+  "FIQ",
+  "HAD A",
+  "HAD D",
+  "SF-36 PCS",
+  "SF-36 MCS",
+  "IgG+SGC%",
+  "PPT avg",
+  "CPM",
+  "MFI GF",
+  "PSQI"
+), function(x) {
+  sum(is.na(metadata_filt[metadata_filt$FM1_HC0 == "1", x]))
+})
+missing_FMm <- sapply(c(
+  "Age",
+  "BMI",
+  "Pain duration",
+  "FM duration",
+  "VAS avg",
+  "VAS max",
+  "FIQ",
+  "HAD A",
+  "HAD D",
+  "SF-36 PCS",
+  "SF-36 MCS",
+  "IgG+SGC%",
+  "PPT avg",
+  "CPM",
+  "MFI GF",
+  "PSQI"
+), function(x) {
+  sum(is.na(metadata_filt[metadata_filt$VASavg_max_FIQ_2clusters == "mild", x]))
+})
+
+missing_FMs <- sapply(c(
+  "Age",
+  "BMI",
+  "Pain duration",
+  "FM duration",
+  "VAS avg",
+  "VAS max",
+  "FIQ",
+  "HAD A",
+  "HAD D",
+  "SF-36 PCS",
+  "SF-36 MCS",
+  "IgG+SGC%",
+  "PPT avg",
+  "CPM",
+  "MFI GF",
+  "PSQI"
+), function(x) {
+  sum(is.na(metadata_filt[metadata_filt$VASavg_max_FIQ_2clusters == "severe", x]))
+})
+
+missing_HC <- sapply(c(
+  "Age",
+  "BMI",
+  "VAS avg",
+  "VAS max",
+  "HAD A",
+  "HAD D",
+  "SF-36 PCS",
+  "SF-36 MCS",
+  "IgG+SGC%",
+  "PPT avg",
+  "CPM",
+  "MFI GF",
+  "PSQI"
+), function(x) {
+  sum(is.na(metadata_filt[metadata_filt$FM1_HC0 == "0", x]))
+})
+# Reformat values
+metadata_df_publ[is.na(metadata_df_publ)] <- "NA"
+meta_corr_fm$P[meta_corr_fm$P == -1] = NA
+meta_corr_hc$P[meta_corr_hc$P == -1] = NA
+write_xlsx(list("Metadata table" = metadata_df_publ, "Correlation r FM" = data.frame(meta_corr_fm$r), "Correlation P FM" = data.frame(meta_corr_fm$P), "Correlation r HC" = data.frame(meta_corr_hc$r), "Correlation P HC" = data.frame(meta_corr_hc$P)), path=paste0(params$workingDir, params$outputDir, "tables/metadata_dataframe_BMI28.xlsx"))
+metadata_df_publ
+```
+
+## Plotting metadata
+```{r}
+plot_metadata <- metadata_filt
+plot_metadata$FM_HC <- NA
+plot_metadata[plot_metadata$FM1_HC0 == "1", "FM_HC"] <- "FM"
+plot_metadata[plot_metadata$FM1_HC0 == "0", "FM_HC"] <- "HC"
+plot_metadata$FM_HC <- factor(plot_metadata$FM_HC, levels = c("HC", "FM"))
+ggplot(data = plot_metadata, aes(x = FM_HC, y = Age, fill = FM_HC)) + geom_boxplot() + geom_point(position = position_jitterdodge()) + scale_fill_manual(values = c("#2111B6", "#b4000a")) + ylim(20, 65)+ stat_compare_means()
+ggplot(data = plot_metadata, aes(x = FM_HC, y = BMI, fill = FM_HC)) + geom_boxplot() + geom_point(position = position_jitterdodge()) + scale_fill_manual(values = c("#2111B6", "#b4000a")) + ylim(18, 30)+ stat_compare_means()
+ggplot(data = plot_metadata, aes(x = FM_HC, y = `IgG+SGC%`, fill = FM_HC)) + geom_boxplot() + geom_point(position = position_jitterdodge()) + scale_fill_manual(values = c("#2111B6", "#b4000a")) + ylim(0, 100)+ stat_compare_means()
+ggplot(data = plot_metadata, aes(x = VASavg_max_FIQ_2clusters, y = `IgG+SGC%`, fill = VASavg_max_FIQ_2clusters)) + geom_boxplot() + geom_point(position = position_jitterdodge()) + scale_fill_manual(values = c("white", "#2111B6", "#b4000a")) + ylim(0, 100) + stat_compare_means()
+ggplot(data = plot_metadata, aes(x = FM_HC, y = `PPT avg`, fill = FM_HC)) + geom_boxplot() + geom_point(position = position_jitterdodge()) + scale_fill_manual(values = c("#2111B6", "#b4000a")) + ylim(100, 700) + stat_compare_means()
+ggplot(data = plot_metadata, aes(x = FM_HC, y = CPM, fill = FM_HC)) + geom_boxplot() + geom_point(position = position_jitterdodge()) + scale_fill_manual(values = c("#2111B6", "#b4000a")) + ylim(-2, 2) + stat_compare_means()
+ggplot(data = plot_metadata, aes(x = FM_HC, y = PSQI, fill = FM_HC)) + geom_boxplot() + geom_point(position = position_jitterdodge()) + scale_fill_manual(values = c("#2111B6", "#b4000a"))  + stat_compare_means()
+
+```
+
+# Combine IDs
+```{r}
+# All IDs
+C18_IDs_all <-
+  right_join(
+    C18_IDs %>% dplyr::select(
+      -`m/z`,
+      -rt,
+      -`Which library/group`
+    ) %>% dplyr::rename("Comment" = `Comment Henrik`),
+    C18_IDd_feat_filt %>% dplyr::select(Compound, cov_FM, CV_w1, mz_theo, rt_theo, ppm_diff, rt_diff) %>% dplyr::rename("CV" = CV_w1),
+    by = "Compound"
+  ) %>% dplyr::select(Compound, Abbreviation, Class, Function, cov_FM, CV, mz_theo, rt_theo, ppm_diff, rt_diff, Adduct, `Database links`, Comment)
+
+HILIC_IDs_all <-
+  HILIC_stats %>% dplyr::rename(
+    "cov_FM" = coverage,
+    "CV" = cv_dt,
+    "mz_theo" = `mz Pos`,
+    "rt_theo" = RT, 
+    "ppm_diff" = mean_ppm_diff,
+    "rt_diff" = mean_rt_diff,
+    "Comment" = `Comment on peak in serum`
+  ) %>% dplyr::mutate(rt_theo = rt_theo*60)
+combined_IDs_all <- rbind(C18_IDs_all %>% dplyr::mutate("Method" = "C18"), HILIC_IDs_all %>% dplyr::mutate("Method" = "HILIC"))
+combined_IDs_all <- combined_IDs_all[-grep("IS:", combined_IDs_all$Compound), ]
+# Filtered IDs
+filt_C18_IDs <-
+  right_join(
+    C18_IDs %>% dplyr::select(
+      -`m/z`,
+      -rt,
+      -`Which library/group`
+    ) %>% dplyr::rename("Comment" = `Comment Henrik`),
+    C18_IDd_feat_filt %>% dplyr::select(Compound, cov_FM, CV_w1, mz_theo, rt_theo, ppm_diff, rt_diff) %>% dplyr::rename("CV" = CV_w1),
+    by = "Compound"
+  ) %>% dplyr::select(Compound, Abbreviation, Class, Function, cov_FM, CV, mz_theo, rt_theo, ppm_diff, rt_diff, Adduct, `Database links`, Comment) %>% 
+  dplyr::filter(!Compound %in% exclude_C18)
+
+filt_HILIC_IDs <-
+  HILIC_stats %>% dplyr::rename(
+    "cov_FM" = coverage,
+    "CV" = cv_dt,
+    "mz_theo" = `mz Pos`,
+    "rt_theo" = RT, 
+    "ppm_diff" = mean_ppm_diff,
+    "rt_diff" = mean_rt_diff,
+    "Comment" = `Comment on peak in serum`
+  ) %>% dplyr::mutate(rt_theo = rt_theo*60) %>% 
+  dplyr::filter(!Compound %in% exclude_HILIC)
+combined_IDs <- rbind(filt_C18_IDs %>% dplyr::mutate("Method" = "C18"), filt_HILIC_IDs %>% dplyr::mutate("Method" = "HILIC"))
+combined_IDs <- combined_IDs[-grep("IS:", combined_IDs$Compound), ]
+combined_IDs[combined_IDs$Compound == "Valine", "mz_theo"] <- 162.05014
+write_xlsx(combined_IDs, path = paste0(params$workingDir, params$outputDir, "tables/unique_IDs.xlsx"))
+
+# Filter out non-suitable compounds
+not_relevant_IDs <- read_xlsx(path = paste0(params$workingDir, params$outputDir, "tables/unique_IDs_manual_check.xlsx"), sheet = 1) %>% dplyr::filter(`Exclude Y/N?` == "Y")
+combined_IDs_filt <- combined_IDs %>% dplyr::filter(!Compound %in% not_relevant_IDs$Compound)
+allData <- allData[,-which(names(allData) %in% not_relevant_IDs$Compound)]
+```
+
+# Linear regression
+
+```{r, include=FALSE}
+allData$binding <- NA
+allData[allData$`IgG+SGC%`<50, "binding"] <- "Low IgG+SGC%"
+allData[allData$`IgG+SGC%`>=50, "binding"] <- "High IgG+SGC%"
+allData$binding <- factor(allData$binding, levels = c("Low IgG+SGC%", "High IgG+SGC%"))
+allData$VASavg_max_FIQ_2clusters <- factor(allData$VASavg_max_FIQ_2clusters, levels = c("severe", "mild", "HC"))
+
+num_comp <- dim(allData)[2] - dim(metadata_filt)[2] - 2
+
+# BMI < 28
+FM_HC_res_BMI28 <- model_FM_HC(dt = allData %>% dplyr::filter(BMI < 28), range = 1:num_comp)
+names(FM_HC_res_BMI28)[which(names(FM_HC_res_BMI28) != "FeatureIndex")] <- paste0(names(FM_HC_res_BMI28)[which(names(FM_HC_res_BMI28) != "FeatureIndex")], "_BMI28")
+FM_sev_res_BMI28 <- model_FM_severity(dt = allData %>% dplyr::filter(BMI < 28), range = 1:num_comp)
+names(FM_sev_res_BMI28)[which(names(FM_sev_res_BMI28) != "FeatureIndex")] <- paste0(names(FM_sev_res_BMI28)[which(names(FM_sev_res_BMI28) != "FeatureIndex")], "_BMI28")
+
+pair_SGC_BMI28 <-
+  model_SGC(dt = allData %>% dplyr::filter(FM1_HC0 == 1 & BMI < 28),
+            range = 1:num_comp)
+names(pair_SGC_BMI28)[which(names(pair_SGC_BMI28) != "FeatureIndex")] <- paste0(names(pair_SGC_BMI28)[which(names(pair_SGC_BMI28) != "FeatureIndex")], "_BMI28")
+
+
+```
+
+# Correlation
+
+## Spearman
+
+Spearman's rank correlation of FM to demographic or clinical parameters
+
+```{r, include=FALSE}
+correlating_factors_HC <-
+  c(
+    "Age",
+    "BMI",
+    "VAS avg",
+    "VAS max",
+    "VAS min",
+    "VAS now",
+    "HAD A",
+    "HAD D",
+    "SF-36 PCS",
+    "SF-36 MCS",
+    "MFI GF",
+    "PSQI",
+    "PPT avg",
+    "CPM",
+    "IgG+SGC%"
+  )
+
+correlating_factors <-
+    c(
+      "Age",
+      "BMI",
+      "Pain duration",
+      "FM duration",
+      "VAS avg",
+      "VAS max",
+      "VAS min",
+      "VAS now",
+      "FIQ",
+      "HAD A",
+      "HAD D",
+      "SF-36 PCS",
+      "SF-36 MCS",
+      "MFI GF",
+      "PSQI",
+      "PPT avg",
+      "CPM",
+      "IgG+SGC%"
+    )
+
+if (adjusted == 1){
+  dt_adj_BMI28 <- adj_age_bmi(df = allData %>% dplyr::filter(BMI < 28), range = 1:num_comp)
+  folder <- "adj_bmi_age"
+} else if (adjusted == 0){
+  dt_adj_BMI28 <- allData %>% dplyr::filter(BMI < 28)
+  folder <- "no_adj"
+} else {
+  stop("Assign if adjusted or not!")
+}
+
+
+# Filter per group
+FM_dt_adj_BMI28 <- dt_adj_BMI28 %>% dplyr::filter(FM1_HC0 == 1)
+FM_highSGC_dt_adj_BMI28 <-  dt_adj_BMI28 %>% dplyr::filter(FM1_HC0 == 1 & binding == "High IgG+SGC%")
+FM_lowSGC_dt_adj_BMI28 <-  dt_adj_BMI28 %>% dplyr::filter(FM1_HC0 == 1 & binding == "Low IgG+SGC%")
+HC_dt_adj_BMI28 <- dt_adj_BMI28 %>% dplyr::filter(FM1_HC0 == 0)
+
+
+# HC BMI < 28
+corrs_HC_BMI28 <-
+  correlation(
+    correlating_factors = correlating_factors_HC,
+    num_feat = num_comp,
+    data = HC_dt_adj_BMI28,
+    correlation_method = "spearman"
+  )
+corr_HC_BMI28 <- corrs_HC_BMI28[["corr"]]
+corr_HC_pVal_BMI28 <- corrs_HC_BMI28[["pVal"]]
+names(corr_HC_BMI28) <- paste(names(corr_HC_BMI28), "corr_HC_BMI28_spear", sep = "_")
+names(corr_HC_pVal_BMI28) <-
+  paste(names(corr_HC_pVal_BMI28), "pVal_HC_BMI28_spear", sep = "_")
+corr_pval_hc_BMI28 <- cbind(corr_HC_BMI28, corr_HC_pVal_BMI28)
+corr_pval_hc_BMI28$FeatureIndex <- rownames(corr_pval_hc_BMI28)
+
+# FM BMI < 28
+corrs_FM_BMI28 <-
+  correlation(
+    correlating_factors,
+    num_feat = num_comp,
+    FM_dt_adj_BMI28,
+    correlation_method = "spearman"
+  )
+corr_FM_BMI28 <- corrs_FM_BMI28[["corr"]]
+corr_FM_BMI28_pVal <- corrs_FM_BMI28[["pVal"]]
+names(corr_FM_BMI28) <- paste(names(corr_FM_BMI28), "corr_BMI28_spear", sep = "_")
+names(corr_FM_BMI28_pVal) <-
+  paste(names(corr_FM_BMI28_pVal), "pVal_BMI28_spear", sep = "_")
+corr_pval_fm_BMI28 <- cbind(corr_FM_BMI28, corr_FM_BMI28_pVal)
+corr_pval_fm_BMI28$FeatureIndex <- rownames(corr_pval_fm_BMI28)
+
+# FM, high binding, BMI < 28
+corrs_FM_highSGC_BMI28 <-
+  correlation(
+    correlating_factors,
+    num_feat = num_comp,
+    FM_highSGC_dt_adj_BMI28,
+    correlation_method = "spearman"
+  )
+corr_FM_highSGC_BMI28 <- corrs_FM_highSGC_BMI28[["corr"]]
+corr_FM_highSGC_BMI28_pVal <- corrs_FM_highSGC_BMI28[["pVal"]]
+names(corr_FM_highSGC_BMI28) <- paste(names(corr_FM_highSGC_BMI28), "corr_highSGC_BMI28_spear", sep = "_")
+names(corr_FM_highSGC_BMI28_pVal) <-
+  paste(names(corr_FM_highSGC_BMI28_pVal), "pVal_highSGC_BMI28_spear", sep = "_")
+corr_pval_FM_highSGC_BMI28 <- cbind(corr_FM_highSGC_BMI28, corr_FM_highSGC_BMI28_pVal)
+corr_pval_FM_highSGC_BMI28$FeatureIndex <- rownames(corr_pval_FM_highSGC_BMI28)
+
+# FM, low binding, BMI < 28
+corrs_FM_lowSGC_BMI28 <-
+  correlation(
+    correlating_factors,
+    num_feat = num_comp,
+    FM_lowSGC_dt_adj_BMI28,
+    correlation_method = "spearman"
+  )
+corr_FM_lowSGC_BMI28 <- corrs_FM_lowSGC_BMI28[["corr"]]
+corr_FM_lowSGC_BMI28_pVal <- corrs_FM_lowSGC_BMI28[["pVal"]]
+names(corr_FM_lowSGC_BMI28) <- paste(names(corr_FM_lowSGC_BMI28), "corr_lowSGC_BMI28_spear", sep = "_")
+names(corr_FM_lowSGC_BMI28_pVal) <-
+  paste(names(corr_FM_lowSGC_BMI28_pVal), "pVal_lowSGC_BMI28_spear", sep = "_")
+corr_pval_FM_lowSGC_BMI28 <- cbind(corr_FM_lowSGC_BMI28, corr_FM_lowSGC_BMI28_pVal)
+corr_pval_FM_lowSGC_BMI28$FeatureIndex <- rownames(corr_pval_FM_lowSGC_BMI28)
+
+# FM severe
+corrs_FMs_BMI28 <-
+  correlation(
+    correlating_factors,
+    num_feat = num_comp,
+    FM_dt_adj_BMI28 %>% dplyr::filter(VASavg_max_FIQ_2clusters == "severe"),
+    correlation_method = "spearman"
+  )
+corr_FMs_BMI28 <- corrs_FMs_BMI28[["corr"]]
+corr_FMs_BMI28_pVal <- corrs_FMs_BMI28[["pVal"]]
+names(corr_FMs_BMI28) <- paste(names(corr_FMs_BMI28), "corr_BMI28_FMs_spear", sep = "_")
+names(corr_FMs_BMI28_pVal) <-
+  paste(names(corr_FMs_BMI28_pVal), "pVal_BMI28_FMs_spear", sep = "_")
+corr_pval_fms_BMI28 <- cbind(corr_FMs_BMI28, corr_FMs_BMI28_pVal)
+corr_pval_fms_BMI28$FeatureIndex <- rownames(corr_pval_fms_BMI28)
+
+# FM mild
+corrs_FMm_BMI28 <-
+  correlation(
+    correlating_factors,
+    num_feat = num_comp,
+    FM_dt_adj_BMI28 %>% dplyr::filter(VASavg_max_FIQ_2clusters == "mild"),
+    correlation_method = "spearman"
+  )
+corr_FMm_BMI28 <- corrs_FMm_BMI28[["corr"]]
+corr_FMm_BMI28_pVal <- corrs_FMm_BMI28[["pVal"]]
+names(corr_FMm_BMI28) <- paste(names(corr_FMm_BMI28), "corr_BMI28_FMm_spear", sep = "_")
+names(corr_FMm_BMI28_pVal) <-
+  paste(names(corr_FMm_BMI28_pVal), "pVal_BMI28_FMm_spear", sep = "_")
+corr_pval_fmm_BMI28 <- cbind(corr_FMm_BMI28, corr_FMm_BMI28_pVal)
+corr_pval_fmm_BMI28$FeatureIndex <- rownames(corr_pval_fmm_BMI28)
+```
+
+
+# PLS-DA
+
+### FM + HC
+#### Ropls
+```{r}
+# Imputation
+plsda_data <-
+  as.data.frame(dt_adj_BMI28)
+colmissing <- which(apply(is.na(plsda_data[, 1:num_comp]), 2, any))
+for (i in 1:length(colmissing)) {
+  temp <- plsda_data[, colmissing[i]]
+  temp[is.na(temp)] <- median(temp, na.rm = T)
+  plsda_data[, colmissing[i]] <- temp
+}
+# Fix columns
+plsda_data$FM_HC <- NA
+plsda_data[plsda_data$FM1_HC0 == 1, "FM_HC"] <- "FM"
+plsda_data[plsda_data$FM1_HC0 == 0, "FM_HC"] <- "HC"
+plsda_data$FM_HC <- factor(plsda_data$FM_HC, levels = c("HC", "FM"))
+
+fit_FM_HC <-
+  hoPLSDA(
+    X = plsda_data[, 1:num_comp],
+    Y = plsda_data$FM_HC,
+    holdouts = index_crossval(plsda_data$FM_HC, nfold = 5, nrep = 10)
+  )
+
+# Save the vip score for model trained on all samples (no holdout, h==0)
+vip_FM_HC <- fit_FM_HC$vip %>%
+  dplyr::rename("FeatureIndex" = var) %>%
+  dplyr::group_by(FeatureIndex) %>% dplyr::mutate(vip0 = vip[h == 0]) %>%
+  dplyr::select(FeatureIndex, vip0) %>% unique() %>% dplyr::rename(vip = vip0)
+write.csv(vip_FM_HC,
+          file = paste0(params$workingDir,
+                        params$outputDir,
+                        "PLSDA/",
+                        folder, "/FM",
+                        "/FM_HC_vip.csv"))
+
+# Scores
+scores_FM_HC_plot <-
+  plotscores(fit = fit_FM_HC) + labs(color = "Group", shape = "Group") +
+  stat_ellipse() +
+  scale_color_manual(values = c("#2111B6", "#b4000a")) +
+  theme(title = element_text(size = 20), axis.title = element_text(size = 20), axis.text = element_text(size = 10))
+ggsave(
+  filename = "FM_HC_scores.png",
+  plot = scores_FM_HC_plot,
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/FM"),
+  dpi = 300,
+  device = "png"
+)
+# Loadings
+loadings_FM_HC_plot <-
+  plotloadings(fit_FM_HC, vipname = 1, vipframe = 1) +
+  theme(title = element_text(size = 20), axis.title = element_text(size = 20), axis.text = element_text(size = 10))
+ggsave(
+  filename = "FM_HC_loadings.png",
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/FM"),
+  plot = loadings_FM_HC_plot,
+  width = 350,
+  height = 350,
+  units = "mm",
+  dpi = 300,
+  device = "png"
+)
+
+# VIP
+vip_FM_HC_plot <-
+  plotvip(fit_FM_HC, cutoff = 0) + ylim(0,2.5) +
+  theme(title = element_text(size = 20), axis.title = element_text(size = 20), axis.text = element_text(size = 8)) + scale_x_discrete(guide = guide_axis(angle = 45))
+ggsave(
+  filename = "FM_HC_vip.png",
+  plot = vip_FM_HC_plot,
+  device = "png",
+  height = 200,
+  width = 700,
+  units = "mm",
+  dpi = 300,
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/FM")
+)
+
+# Combined plot
+all_plot_FM_HC <- ggarrange(ggarrange(scores_FM_HC_plot, loadings_FM_HC_plot, ncol = 2, nrow = 1), plotvip(fit_FM_HC, cutoff = 1) + ylim(0,2.5) +
+  theme(title = element_text(size = 20), axis.title = element_text(size = 20), axis.text = element_text(size = 8)) + scale_x_discrete(guide = guide_axis(angle = 45)), nrow = 2, ncol = 1)
+ggsave(
+  filename = "FM_HC_combined_plot.png",
+  plot = all_plot_FM_HC,
+  device = "png",
+  height = 400,
+  width = 400,
+  units = "mm",
+  dpi = 300,
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/FM")
+)
+
+scores_FM_HC_plot
+loadings_FM_HC_plot
+vip_FM_HC_plot
+
+all_plot_FM_HC
+
+perf_FM_HC <-
+  fitperf(fit_FM_HC, level = c("HC", "FM"))
+perf_FM_HC <- full_join(
+  perf_FM_HC,
+  fit_FM_HC$pred %>% filter(holdout) %>% group_by(h) %>% dplyr::summarize(
+    TP = sum(pred == "FM" & Y == "FM"),
+    FN = sum(pred == "HC" & Y == "FM"),
+    TN = sum(pred == "HC" & Y == "HC"),
+    FP = sum(pred == "FM" & Y == "HC")
+  ) %>% mutate(
+    sensitivity = TP / (TP + FN),
+    specificity = TN / (TN + FP)
+  )
+)
+mean_row <-
+  data.frame(
+    "h" = "mean",
+    "ER" = mean(perf_FM_HC$ER),
+    "auc" = mean(perf_FM_HC$auc),
+    "acc" = mean(perf_FM_HC$acc),
+    "sensitivity" = mean(perf_FM_HC$sensitivity),
+    "specificity" = mean(perf_FM_HC$specificity)
+  )
+median_row <-
+  data.frame(
+    "h" = "median",
+    "ER" = median(perf_FM_HC$ER),
+    "auc" = median(perf_FM_HC$auc),
+    "acc" = median(perf_FM_HC$acc),
+    "sensitivity" = median(perf_FM_HC$sensitivity),
+    "specificity" = median(perf_FM_HC$specificity)
+  )
+perf_FM_HC <- rbind(rbind(perf_FM_HC %>% dplyr::select(-TP,-FN,-TN,-FP), mean_row), median_row)
+
+write.csv(perf_FM_HC,
+           file = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/FM/FM_HC_res.csv"))
+perf_FM_HC
+
+ggplot(data = perf_FM_HC) + geom_boxplot(aes(x = "AUC", y = auc)) + geom_point(size = 0.5, aes(x = "AUC", y = auc, color = "AUC"), position = position_jitterdodge())
+
+# Permutation
+num_perm = 10000
+permutation_results <- c()
+permutation_results <- rbind(permutation_results, do.call("rbind", lapply(1:num_perm, function(h) {
+    Y_perm <- sample(plsda_data$FM_HC)
+  perm_res <-
+    hoPLSDA(
+      X = plsda_data[, 1:num_comp],
+      Y = Y_perm,
+      holdouts = index_crossval(Y_perm, nfold = 5, nrep = 10)
+    )
+  perm_perf <- fitperf(perm_res, level = c("HC", "FM"))
+  perm_perf$auc
+  })))
+permutation_pVal_FM_HC <- mean(permutation_results >= perf_FM_HC[perf_FM_HC$h == "mean",]$auc, na.rm = T) # number of times higher AUC in permutation divided by number of permutations
+```
+
+## FM mild vs FM severe
+```{r}
+plsda_data_FM <- plsda_data %>% dplyr::filter(FM_HC == "FM")
+plsda_data_FM$VASavg_max_FIQ_2clusters <- factor(plsda_data_FM$VASavg_max_FIQ_2clusters, levels = c("mild", "severe"))
+fit_FMs_FMm <-
+  hoPLSDA(
+    X = plsda_data_FM[, 1:num_comp],
+    Y = plsda_data_FM$VASavg_max_FIQ_2clusters,
+    holdouts = index_crossval(plsda_data_FM$VASavg_max_FIQ_2clusters, nfold = 5, nrep = 10)
+  )
+
+# Save the vip score for model trained on all samples (no holdout, h==0)
+vip_FMs_FMm <- fit_FMs_FMm$vip %>%
+  dplyr::rename("FeatureIndex" = var) %>%
+  dplyr::group_by(FeatureIndex) %>% dplyr::mutate(vip0 = vip[h == 0]) %>%
+  dplyr::select(FeatureIndex, vip0) %>% unique()
+write.csv(vip_FMs_FMm,
+          file = paste0(params$workingDir,
+                        params$outputDir,
+                        "PLSDA/",
+                        folder, "/FMs_FMm/vip_FMs_FMm.csv"))
+
+# Scores
+scores_FMs_FMm_plot <-
+  plotscores(fit = fit_FMs_FMm) + labs(color = "Group", shape = "Group") +
+  stat_ellipse() + 
+  scale_color_manual(values = c("#2111B6", "#b4000a")) +
+  theme(title = element_text(size = 20), axis.title = element_text(size = 20), axis.text = element_text(size = 10))
+ggsave(
+  filename = "FMs_FMm_scores.png",
+  plot = scores_FMs_FMm_plot,
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/FMs_FMm/"),
+  dpi = 300,
+  device = "png"
+)
+# Loadings
+loadings_FMs_FMm_plot <-
+  plotloadings(fit_FMs_FMm, vipname = 1, vipframe = 1) +
+  theme(title = element_text(size = 20), axis.title = element_text(size = 20), axis.text = element_text(size = 10))
+ggsave(
+  filename = "FMs_FMm_loadings.png",
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/FMs_FMm"),
+  plot = loadings_FMs_FMm_plot,
+  width = 350,
+  height = 350,
+  units = "mm",
+  dpi = 300,
+  device = "png"
+)
+
+# VIP
+vip_FMs_FMm_plot <-
+  plotvip(fit_FMs_FMm, cutoff = 1.2) + ylim(0,3) +
+  theme(title = element_text(size = 20), axis.title = element_text(size = 20), axis.text = element_text(size = 8)) + scale_x_discrete(guide = guide_axis(angle = 45))
+ggsave(
+  filename = "FMs_FMm_vip.png",
+  plot = vip_FMs_FMm_plot,
+  device = "png",
+  height = 200,
+  width = 300,
+  units = "mm",
+  dpi = 300,
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/FMs_FMm")
+)
+
+# Combined plot
+all_plot_FMs_FMm <- ggarrange(ggarrange(scores_FMs_FMm_plot, loadings_FMs_FMm_plot, ncol = 2, nrow = 1), vip_FMs_FMm_plot, nrow = 2, ncol = 1)
+ggsave(
+  filename = "FMs_FMm_combined_plot.png",
+  plot = all_plot_FMs_FMm,
+  device = "png",
+  height = 400,
+  width = 400,
+  units = "mm",
+  dpi = 300,
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/FMs_FMm")
+)
+
+scores_FMs_FMm_plot
+loadings_FMs_FMm_plot
+vip_FMs_FMm_plot
+
+all_plot_FMs_FMm
+
+perf_FMs_FMm <-
+  fitperf(fit_FMs_FMm, level = c("mild", "severe"))
+perf_FMs_FMm <- full_join(
+  perf_FMs_FMm,
+  fit_FMs_FMm$pred %>% filter(holdout) %>% group_by(h) %>% dplyr::summarize(
+    TP = sum(pred == "severe" & Y == "severe"),
+    FN = sum(pred == "mild" & Y == "severe"),
+    TN = sum(pred == "mild" & Y == "mild"),
+    FP = sum(pred == "severe" & Y == "mild")
+  ) %>% mutate(
+    sensitivity = TP / (TP + FN),
+    specificity = TN / (TN + FP)
+  )
+)
+mean_row <-
+  data.frame(
+    "h" = "mean",
+    "ER" = mean(perf_FMs_FMm$ER),
+    "auc" = mean(perf_FMs_FMm$auc),
+    "acc" = mean(perf_FMs_FMm$acc),
+    "sensitivity" = mean(perf_FMs_FMm$sensitivity),
+    "specificity" = mean(perf_FMs_FMm$specificity)
+  )
+median_row <-
+  data.frame(
+    "h" = "median",
+    "ER" = median(perf_FMs_FMm$ER),
+    "auc" = median(perf_FMs_FMm$auc),
+    "acc" = median(perf_FMs_FMm$acc),
+    "sensitivity" = median(perf_FMs_FMm$sensitivity),
+    "specificity" = median(perf_FMs_FMm$specificity)
+  )
+perf_FMs_FMm <-
+  rbind(rbind(perf_FMs_FMm %>% dplyr::select(-TP,-FN,-TN,-FP), mean_row), median_row)
+write.csv(perf_FMs_FMm,
+           file = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/FMs_FMm/FMs_FMm_res.csv"))
+perf_FMs_FMm
+
+# Permutation
+num_perm = 10000
+permutation_results_FMs_FMm <- c()
+permutation_results_FMs_FMm <- rbind(permutation_results_FMs_FMm, do.call("rbind", lapply(1:num_perm, function(h) {
+    Y_perm <- sample(plsda_data_FM$VASavg_max_FIQ_2clusters)
+  perm_res <-
+    hoPLSDA(
+    X = plsda_data_FM[, 1:num_comp],
+    Y = Y_perm,
+    holdouts = index_crossval(Y_perm, nfold = 5, nrep = 10)
+  )
+  perm_perf <- fitperf(perm_res, level = c("mild", "severe"))
+  perm_perf$auc
+  })))
+permutation_pVal_FMs_FMm <- mean(permutation_results_FMs_FMm >= perf_FMs_FMm[perf_FMs_FMm$h == "mean",]$auc, na.rm = T) # number of times higher AUC in permutation divided by number of permutations
+```
+
+
+## IgG+SGC%
+```{r}
+fit_SGC <-
+  hoPLSDA(
+    X = plsda_data_FM[, 1:num_comp],
+    Y = plsda_data_FM$binding,
+    holdouts = index_crossval(plsda_data_FM$binding, nfold = 5, nrep = 10)
+  )
+
+# Save the vip score for model trained on all samples (no holdout, h==0)
+vip_SGC <- fit_SGC$vip %>%
+  dplyr::rename("FeatureIndex" = var) %>%
+  dplyr::group_by(FeatureIndex) %>% dplyr::mutate(vip0 = vip[h == 0]) %>%
+  dplyr::select(FeatureIndex, vip0) %>% unique()
+write.csv(vip_SGC,
+          file = paste0(params$workingDir,
+                        params$outputDir,
+                        "PLSDA/",
+                        folder, "/SGC/vip_SGC.csv"))
+
+# Scores
+scores_SGC_plot <-
+  plotscores(fit = fit_SGC) + labs(color = "Group", shape = "Group") +
+  stat_ellipse() + 
+  scale_color_manual(values = c("#2111B6", "#b4000a")) +
+  theme(title = element_text(size = 20), axis.title = element_text(size = 20), axis.text = element_text(size = 10))
+ggsave(
+  filename = "SGC_scores.png",
+  plot = scores_SGC_plot,
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/SGC/"),
+  dpi = 300,
+  device = "png"
+)
+# Loadings
+loadings_SGC_plot <-
+  plotloadings(fit_SGC, vipname = 1, vipframe = 1) +
+  theme(title = element_text(size = 20), axis.title = element_text(size = 20), axis.text = element_text(size = 10))
+ggsave(
+  filename = "SGC_loadings.png",
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/SGC"),
+  plot = loadings_SGC_plot,
+  width = 350,
+  height = 350,
+  units = "mm",
+  dpi = 300,
+  device = "png"
+)
+
+# VIP
+vip_SGC_plot <-
+  plotvip(fit_SGC, cutoff = 1.2) + ylim(0,3) +
+  theme(title = element_text(size = 20), axis.title = element_text(size = 20), axis.text = element_text(size = 8)) + scale_x_discrete(guide = guide_axis(angle = 45))
+ggsave(
+  filename = "SGC_vip.png",
+  plot = vip_SGC_plot,
+  device = "png",
+  height = 200,
+  width = 300,
+  units = "mm",
+  dpi = 300,
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/SGC")
+)
+
+# Combined plot
+all_plot_SGC <- ggarrange(ggarrange(scores_SGC_plot, loadings_SGC_plot, ncol = 2, nrow = 1), vip_SGC_plot, nrow = 2, ncol = 1)
+ggsave(
+  filename = "SGC_combined_plot.png",
+  plot = all_plot_SGC,
+  device = "png",
+  height = 400,
+  width = 400,
+  units = "mm",
+  dpi = 300,
+  path = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/SGC")
+)
+
+scores_SGC_plot
+loadings_SGC_plot
+vip_SGC_plot
+
+all_plot_SGC
+
+perf_SGC <-
+  fitperf(fit_SGC, level = c("Low IgG+SGC%", "High IgG+SGC%"))
+perf_SGC <- full_join(
+  perf_SGC,
+  fit_SGC$pred %>% filter(holdout) %>% group_by(h) %>% dplyr::summarize(
+    TP = sum(pred == "High IgG+SGC%" & Y == "High IgG+SGC%"),
+    FN = sum(pred == "Low IgG+SGC%" & Y == "High IgG+SGC%"),
+    TN = sum(pred == "Low IgG+SGC%" & Y == "Low IgG+SGC%"),
+    FP = sum(pred == "High IgG+SGC%" & Y == "Low IgG+SGC%")
+  ) %>% mutate(
+    sensitivity = TP / (TP + FN),
+    specificity = TN / (TN + FP)
+  )
+)
+mean_row <-
+  data.frame(
+    "h" = "mean",
+    "ER" = mean(perf_SGC$ER),
+    "auc" = mean(perf_SGC$auc),
+    "acc" = mean(perf_SGC$acc),
+    "sensitivity" = mean(perf_SGC$sensitivity),
+    "specificity" = mean(perf_SGC$specificity)
+  )
+median_row <-
+  data.frame(
+    "h" = "median",
+    "ER" = median(perf_SGC$ER),
+    "auc" = median(perf_SGC$auc),
+    "acc" = median(perf_SGC$acc),
+    "sensitivity" = median(perf_SGC$sensitivity),
+    "specificity" = median(perf_SGC$specificity)
+  )
+perf_SGC <-
+  rbind(rbind(perf_SGC %>% dplyr::select(-TP,-FN,-TN,-FP), mean_row), median_row)
+write.csv(perf_SGC,
+           file = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/SGC/SGC_res.csv"))
+
+# Permutation
+num_perm = 10000
+permutation_results_SGC <- c()
+permutation_results_SGC <- rbind(permutation_results_SGC, do.call("rbind", lapply(1:num_perm, function(h) {
+    Y_perm <- sample(plsda_data_FM$binding)
+  perm_res <-
+    hoPLSDA(
+    X = plsda_data_FM[, 1:num_comp],
+    Y = Y_perm,
+    holdouts = index_crossval(Y_perm, nfold = 5, nrep = 10)
+  )
+  perm_perf <- fitperf(perm_res, level = c("Low IgG+SGC%", "High IgG+SGC%"))
+  perm_perf$auc
+  })))
+permutation_pVal_SGC <- mean(permutation_results_SGC >= perf_SGC[perf_SGC$h == "mean",]$auc, na.rm = T) # number of times higher AUC in permutation divided by number of permutations
+```
+## Summarize PLSDA
+```{r}
+plsda_sum <-
+  rbind(
+    perf_FM_HC[perf_FM_HC$h == "mean",] %>% mutate(h = "FM and HC"),
+    perf_FMs_FMm[perf_FMs_FMm$h == "mean",] %>% mutate(h = "FM severe and FM mild"),
+    perf_SGC[perf_SGC$h == "mean",] %>% dplyr::mutate(h = "FM with high and low IgG+SGC%")
+  ) %>% dplyr::rename(
+    Model = h,
+    "Mean AUC" = auc,
+    "Mean accuracy" = acc,
+    "Mean error rate" = ER,
+    "Mean sensitivity" = sensitivity,
+    "Mean specificity" = specificity
+  )  %>% dplyr::select(
+    Model,
+    `Mean AUC`,
+    `Mean accuracy`,
+    `Mean error rate`,
+    `Mean sensitivity`,
+    `Mean specificity`
+  ) %>% dplyr::mutate(across(
+    c(
+      `Mean AUC`,
+      `Mean accuracy`,
+      `Mean error rate`,
+      `Mean sensitivity`,
+      `Mean specificity`
+    ),
+    ~round(., 2)
+  ))
+plsda_sum$P <- NA
+plsda_sum[plsda_sum$Model == "FM and HC", "P"] <-
+  format_pVal(permutation_pVal_FM_HC)
+plsda_sum[plsda_sum$Model == "FM severe and FM mild", "P"] <-
+  format_pVal(permutation_pVal_FMs_FMm)
+plsda_sum[plsda_sum$Model == "FM with high and low IgG+SGC%", "P"] <-
+  format_pVal(permutation_pVal_SGC)
+
+write.csv(plsda_sum, file = paste0(params$workingDir, params$outputDir, "PLSDA/", folder, "/plsda_perf_sum.csv"))
+plsda_sum
+```
+
+# Full results
+```{r, include=FALSE}
+# Combine all results
+full_results <-
+  as.data.frame(
+    right_join(combined_IDs %>% dplyr::mutate("FeatureIndex" = Compound), FM_HC_res_BMI28, by = "FeatureIndex") %>%
+      left_join(FM_sev_res_BMI28, by = "FeatureIndex") %>%
+      left_join(pair_SGC_BMI28, by = "FeatureIndex") %>%
+      left_join(vip_FM_HC, by = "FeatureIndex") %>%
+      left_join(corr_pval_fm_BMI28, by = "FeatureIndex") %>%
+      left_join(corr_pval_hc_BMI28, by = "FeatureIndex") %>%
+      left_join(corr_pval_FM_lowSGC_BMI28, by = "FeatureIndex") %>%
+      left_join(corr_pval_FM_highSGC_BMI28, by = "FeatureIndex") %>%
+      left_join(corr_pval_fmm_BMI28, by = "FeatureIndex") %>%
+      left_join(corr_pval_fms_BMI28, by = "FeatureIndex")
+  ) %>% dplyr::mutate(pVal_FM_HC_FDR_BMI28 = p.adjust(pVal_FM_HC_BMI28, method = "fdr"), pVal_anova_FDR_BMI28 = p.adjust(pVal_anova_BMI28, method = "fdr"))
+
+# Change names and classes for plotting
+full_results[full_results$Class %in% c("Exposome", "Peptide", "Polyamine", "Polyamine derivative"), "Class"] <- "Other"
+full_results[full_results$Class %in% c("Vitamin", "Vitamin derivative"), "Class"] <- "Vitamin or its derivative"
+full_results[full_results$Class %in% c("Nucleoside", "Nucleotide", "Purine derivative", "Pyridine derivative", "Pyrimidine derivative"), "Class"] <- "Nucleotide or its derivatives"
+
+# Rename metabolites so they are uniform
+full_results$Compound <- str_replace_all(full_results$Compound, "L-", "")
+full_results$Abbreviation <- str_replace_all(full_results$Abbreviation, "L-", "")
+full_results$Abbreviation <- str_replace_all(full_results$Abbreviation, "Acid", "acid")
+full_results[full_results$Compound == "Methionine Sulfoxide", "Abbreviation"] <- "Methionine sulfoxide"
+
+
+rownames(full_results) <- full_results$Abbreviation
+order_df <- read_xlsx(path = paste0(params$workingDir, params$outputDir, "tables/results_order.xlsx"))
+full_results <- full_results[order(match(full_results$Compound, order_df$Compound)),]
+
+write.csv(
+  full_results,
+  file = paste0(
+    params$workingDir,
+    params$outputDir,
+    "tables/full_results.csv"
+  )
+)
+
+full_results_VIP_filt <-
+  full_results %>% dplyr::filter(
+    vip > 1
+  )
+full_results_FDR_filt <-
+  full_results %>% dplyr::filter(pVal_FM_HC_FDR_BMI28 < 0.1 | pVal_anova_FDR_BMI28 < 0.1)
+
+write_xlsx(
+  list("Metabolomics data" = allData %>% dplyr::select(Filename, names(allData)[which(names(allData) %in% full_results$FeatureIndex)])),
+  path = paste0(
+    params$workingDir,
+    params$outputDir,
+    "tables/metabolomics_data.xlsx"
+  )
+)
+
+suppl_table <- full_results %>% dplyr::select(Compound, Abbreviation, Class, `Database links`, Method, vip, cov_FM, CV) %>% dplyr::mutate("vip" = round(vip, 2))
+write.csv(
+  suppl_table,
+  file = paste0(
+    params$workingDir,
+    params$outputDir,
+    "tables/suppl_table3.csv"
+  )
+)
+```
+
+# Formatted tables
+## Supplementary table
+
+```{r}
+supp_table2 <- full_results %>% dplyr::select(Compound, Abbreviation, Class, `Database links`, vip) %>% dplyr::mutate(vip = round(vip, 2))
+
+write.csv(supp_table2, file = paste0(params$workingDir,params$outputDir, "tables/supp_table2.csv"))
+```
+
+## Sign. results table 
+
+```{r}
+# VIP
+table_cleaned <-
+  full_results_VIP_filt %>% dplyr::select(
+    Compound,
+    Abbreviation,
+    Class,
+    FC_FM_HC_BMI28,
+    pVal_FM_HC_BMI28,
+    vip
+  )
+table_cleaned <- table_cleaned %>%
+  dplyr::mutate(across(c(grep("FC", names(table_cleaned)), grep("vip", names(table_cleaned))), ~ round(., 2)))
+# across(c(grep("pVal", names(table_cleaned))), ~ format_pVal(.)))
+table_cleaned$pVal_FM_HC_BMI28 <- sapply(table_cleaned[, "pVal_FM_HC_BMI28"], function(x) format_pVal(x))
+# FDR < 0.1
+table_FDR_cleaned <-
+  full_results_FDR_filt %>% dplyr::select(
+    Compound,
+    Abbreviation,
+    Class,
+    FC_FM_HC_BMI28,
+    pVal_FM_HC_BMI28,
+    pVal_FM_HC_FDR_BMI28,
+    vip
+  )
+table_FDR_cleaned <- table_FDR_cleaned %>%
+  dplyr::mutate(across(c(grep("FC", names(table_FDR_cleaned)), grep("vip", names(table_FDR_cleaned))), ~ round(., 2)))
+table_FDR_cleaned$pVal_FM_HC_BMI28 <- sapply(table_FDR_cleaned[, "pVal_FM_HC_BMI28"], function(x) format_pVal(x))
+table_FDR_cleaned$pVal_FM_HC_FDR_BMI28 <- sapply(table_FDR_cleaned[, "pVal_FM_HC_FDR_BMI28"], function(x) format_pVal(x))
+
+write_xlsx(
+  list("VIP>1" = table_cleaned,
+       "FDR<0.1" = table_FDR_cleaned),
+  path = paste0(
+    params$workingDir,
+    params$outputDir,
+    "tables/cleaned_sign_results.xlsx"
+  )
+)
+```
+
+# Fold change
+
+## BMI < 28
+### All
+```{r}
+# All FC in same dataframe for clustering and colors
+FC_only_BMI28_all <-
+  full_results %>% dplyr::select(FC_FM_HC_BMI28,
+                                 FC_FMs_HC_BMI28,
+                                 FC_FMm_HC_BMI28,
+                                 FC_FMs_FMm_BMI28,
+                                 FC_SGC_BMI28) %>%
+  dplyr::rename(
+    "FM - HC" = FC_FM_HC_BMI28,
+    "FM severe - HC" = FC_FMs_HC_BMI28,
+    "FM mild - HC" = FC_FMm_HC_BMI28,
+    "FM severe - FM mild" = FC_FMs_FMm_BMI28,
+    "High - Low IgG+SGC%" = FC_SGC_BMI28
+  )
+
+max_corr_BMI28_all <-
+  max(max(FC_only_BMI28_all, na.rm = T),-min(FC_only_BMI28_all, na.rm = T))
+myBreaks_BMI28_all <-
+  c(
+    seq(-max_corr_BMI28_all, 0, length.out = ceiling(palettelength / 2) + 1),
+    seq((max_corr_BMI28_all) / palettelength,
+        max_corr_BMI28_all,
+        length.out = floor(palettelength / 2)
+    )
+  )
+max_FC_BMI28_all <-
+  max(max(FC_only_BMI28_all, na.rm = T), -min(FC_only_BMI28_all, na.rm = T))
+
+# All BMI
+FC_pval_BMI28_all <-
+  full_results  %>% dplyr::select(
+    pVal_FM_HC_BMI28,
+    pVal_FMs_HC_BMI28,
+    pVal_FMm_HC_BMI28,
+    pVal_FMs_FMm_BMI28,
+    pVal_SGC_BMI28
+  )
+
+
+# Legend
+legend_params_BMI28_all = list(
+  at = c(
+    -round(max_FC_BMI28_all, 1),
+    -round(max_FC_BMI28_all, 1) / 2,
+    0,
+    round(max_FC_BMI28_all, 1) / 2,
+    round(max_FC_BMI28_all, 1)
+  ),
+  color_bar = "continuous",
+  title = bquote(Log[2] ~ "FC"),
+  legend_height = unit(3, "cm"),
+  title_gp = gpar(fontsize = 8),
+  labels_gp = gpar(fontsize = 8)
+)
+
+ann_dt <-
+  data.frame(
+    "FeatureIndex" = full_results$FeatureIndex,
+    "Class" = full_results$Class,
+    row.names = full_results$FeatureIndex
+  )
+
+ann_dt$Class <-
+  factor(
+    ann_dt$Class,
+    levels = unique(ann_dt$Class)
+  )
+all_colors <- c(
+    "#117733",
+    "#44AA99",
+    "#88CCEE",
+    "#FFFFFF",
+    "#DDCC77",
+    "#D55E00",
+    "#000000",
+    "#5E0B15",
+    "#8F9491",
+    "#D9CAB3"
+  )
+col_row <- all_colors[1:length(unique(ann_dt$Class))]
+  
+names(col_row) = sort(unique(ann_dt$Class))
+ha <-
+  rowAnnotation(
+    df = ann_dt %>% dplyr::select(Class),
+    col = list(Class = col_row),
+    annotation_name_gp = gpar(fontsize = 8),
+    annotation_name_rot = 315,
+    gp = gpar(col = "#8E8E8E"),
+    annotation_legend_param = list(Class = list(
+      legend_height = unit(3, "cm"),
+      labels_gp = gpar(fontsize = 0.8*8),
+      title_gp = gpar(fontsize = 8)
+    ))
+  )
+
+# Heatmaps
+FC_BMI28_all <- FC_heatmap(
+  FC_dt = FC_only_BMI28_all,
+  pVal_dt = FC_pval_BMI28_all,
+  Breaks = myBreaks_BMI28_all,
+  Color = myColor,
+  fontsz = 8,
+  fontsz_num = 8,
+  title = "",
+  legend_param = legend_params_BMI28_all,
+  right_annotation = ha
+)
+
+
+FC_BMI28_all
+
+save_ComplexHeatmap_png(
+  FC_BMI28_all,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "FC/BMI_28/FC_BMI28_all.png"
+  ),
+  height = 45,
+  width = 20,
+  units = "cm",
+  res = 600
+)
+
+```
+### Filt
+```{r}
+# All FC in same dataframe for clustering and colors
+FC_only_BMI28 <-
+  full_results_VIP_filt %>% dplyr::select(FC_FM_HC_BMI28,
+                                      FC_FMs_HC_BMI28,
+                                      FC_FMm_HC_BMI28,
+                                      FC_FMs_FMm_BMI28) %>%
+  dplyr::rename(
+    "FM - HC" = FC_FM_HC_BMI28,
+    "FM severe - HC" = FC_FMs_HC_BMI28,
+    "FM mild - HC" = FC_FMm_HC_BMI28,
+    "FM severe - FM mild" = FC_FMs_FMm_BMI28
+  )
+max_corr_BMI28 <-
+  max(max(FC_only_BMI28, na.rm = T),-min(FC_only_BMI28, na.rm = T))
+myBreaks_BMI28 <-
+  c(
+    seq(-max_corr_BMI28, 0, length.out = ceiling(palettelength / 2) + 1),
+    seq((max_corr_BMI28) / palettelength,
+        max_corr_BMI28,
+        length.out = floor(palettelength / 2)
+    )
+  )
+max_FC_BMI28 <-
+  max(max(FC_only_BMI28, na.rm = T), -min(FC_only_BMI28, na.rm = T))
+
+# All BMI
+FC_pval_BMI28 <-
+  full_results_VIP_filt %>% dplyr::select(
+    pVal_FM_HC_BMI28,
+    pVal_FMs_HC_BMI28,
+    pVal_FMm_HC_BMI28,
+    pVal_FMs_FMm_BMI28
+  )
+
+
+# Legend
+legend_params_BMI28 = list(
+  at = c(
+    -round(max_FC_BMI28, 1),
+    -round(max_FC_BMI28, 1) / 2,
+    0,
+    round(max_FC_BMI28, 1) / 2,
+    round(max_FC_BMI28, 1)
+  ),
+  color_bar = "continuous",
+  title = bquote(Log[2] ~ "FC"),
+  legend_height = unit(3, "cm"),
+  title_gp = gpar(fontsize = 8),
+  labels_gp = gpar(fontsize = 8)
+)
+
+# Add class for heatmap
+ann_dt_filt <-
+  data.frame(
+    "FeatureIndex" = full_results_VIP_filt$FeatureIndex,
+    "Class" = full_results_VIP_filt$Class,
+    row.names = full_results_VIP_filt$FeatureIndex
+  )
+
+ann_dt_filt$Class <-
+  factor(
+    ann_dt_filt$Class,
+    levels = unique(ann_dt_filt$Class)
+  )
+
+col_row_filt <- all_colors[1:length(unique(ann_dt_filt$Class))]
+names(col_row_filt) = sort(unique(ann_dt_filt$Class))
+ha_filt <-
+  rowAnnotation(
+    df = ann_dt_filt %>% dplyr::select(Class),
+    col = list(Class = col_row_filt),
+    annotation_name_gp = gpar(fontsize = 8),
+    annotation_name_rot = 315,
+    gp = gpar(col = "#8E8E8E"),
+    annotation_legend_param = list(Class = list(
+      legend_height = unit(3, "cm"),
+      labels_gp = gpar(fontsize = 0.8*8),
+      title_gp = gpar(fontsize = 8)
+    ))
+  )
+
+# Heatmaps
+FC_BMI28 <- FC_heatmap(
+  FC_dt = FC_only_BMI28,
+  pVal_dt = FC_pval_BMI28,
+  Breaks = myBreaks_BMI28,
+  Color = myColor,
+  fontsz = 8,
+  fontsz_num = 8,
+  title = "",
+  legend_param = legend_params_BMI28,
+  right_annotation = ha_filt
+)
+
+FC_BMI28
+
+save_ComplexHeatmap_png(
+  FC_BMI28,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "FC/BMI_28/FC_BMI28.png"
+  ),
+  height = 250,
+  width = 200,
+  units = "mm",
+  res = 600
+)
+```
+
+
+# Vulcanoplot
+## BMI < 28
+### p-values
+```{r}
+# FM vs HC
+vulcanoID_FM_HC_BMI28 <-
+  vulcano_plot_ids(
+    full_results %>% dplyr::filter(vip>1) %>% dplyr::rename(FC = FC_FM_HC_BMI28, pVal = pVal_FM_HC_BMI28),
+    NULL,
+    full_results %>% dplyr::mutate(MatchName = Abbreviation) %>% dplyr::filter(vip>1 & pVal_FM_HC_BMI28<0.05),
+    dot_color = "black"
+  ) + xlim(-1, 1) + ylim(0, 3.5)
+
+# FM severe vs HC
+vulcanoID_FMs_HC_BMI28 <-
+  vulcano_plot_ids(
+    full_results %>% dplyr::rename(FC = FC_FMs_HC_BMI28, pVal = pVal_FMs_HC_BMI28),
+    "FM severe - HC",
+    full_results %>% dplyr::mutate(MatchName = Compound) %>% dplyr::filter(vip>1 & pVal_FMs_HC_BMI28<0.05),
+    dot_color = "black"
+  ) + xlim(-1.8, 1.8) + ylim(0, 4)
+# FM severe vs FM mild
+vulcanoID_FMs_FMm_BMI28 <-
+  vulcano_plot_ids(
+    full_results %>% dplyr::rename(FC = FC_FMs_FMm_BMI28, pVal = pVal_FMs_FMm_BMI28),
+    "FM severe - FM mild",
+    full_results %>% dplyr::mutate(MatchName = Compound) %>% dplyr::filter(vip>1 & pVal_FMs_FMm_BMI28<0.05),
+    dot_color = "black"
+  ) + xlim(-1.8, 1.8) + ylim(0, 4)
+# FM mild vs HC
+vulcanoID_FMm_HC_BMI28 <-
+  vulcano_plot_ids(
+    full_results %>% dplyr::rename(FC = FC_FMm_HC_BMI28, pVal = pVal_FMm_HC_BMI28),
+    "FM mild - HC",
+    full_results %>% dplyr::mutate(MatchName = Compound) %>% dplyr::filter(vip>1 & pVal_FMm_HC_BMI28<0.05),
+    dot_color = "black"
+  ) + xlim(-1.8, 1.8) + ylim(0, 4)
+
+vulcanoID_FM_HC_BMI28
+vulcanoID_FMs_HC_BMI28
+vulcanoID_FMs_FMm_BMI28
+vulcanoID_FMm_HC_BMI28
+
+ggsave(
+    filename = "vulcano_FM_HC_ID.png",
+    plot = vulcanoID_FM_HC_BMI28,
+    width = 140,
+    height = 190,
+    units = "mm",
+    device = "png",
+    path = paste0(params$workingDir, params$outputDir, "FC/BMI_28")
+  )
+ggsave(
+    filename = "vulcano_FMs_HC_ID.png",
+    plot = vulcanoID_FMs_HC_BMI28,
+    width = 150,
+    height = 190,
+    units = "mm",
+    device = "png",
+    path = paste0(params$workingDir, params$outputDir, "FC/BMI_28")
+  )
+ggsave(
+    filename = "vulcano_FMm_HC_ID.png",
+    plot = vulcanoID_FMm_HC_BMI28,
+    width = 150,
+    height = 190,
+    units = "mm",
+    device = "png",
+    path = paste0(params$workingDir, params$outputDir, "FC/BMI_28")
+  )
+ggsave(
+    filename = "vulcano_FMs_FMm_ID.png",
+    plot = vulcanoID_FMs_FMm_BMI28,
+    width = 150,
+    height = 190,
+    units = "mm",
+    device = "png",
+    path = paste0(params$workingDir, params$outputDir, "FC/BMI_28")
+  )
+```
+
+# Correlation plotting
+
+## FM
+
+### BMI < 28
+#### All compounds
+```{r}
+exp_corr_BMI28_dt_all <-
+  full_results %>% dplyr::select(
+    Age_corr_BMI28_spear,
+    BMI_corr_BMI28_spear,
+    `Pain duration_corr_BMI28_spear`,
+    `FM duration_corr_BMI28_spear`,
+    `VAS avg_corr_BMI28_spear`,
+    `VAS max_corr_BMI28_spear`,
+    `VAS min_corr_BMI28_spear`,
+    `VAS now_corr_BMI28_spear`,
+    FIQ_corr_BMI28_spear,
+    `HAD A_corr_BMI28_spear`,
+    `HAD D_corr_BMI28_spear`,
+    `SF-36 PCS_corr_BMI28_spear`,
+    `SF-36 MCS_corr_BMI28_spear`,
+    `MFI GF_corr_BMI28_spear`,
+    PSQI_corr_BMI28_spear,
+    `PPT avg_corr_BMI28_spear`,
+    CPM_corr_BMI28_spear,
+    `IgG+SGC%_corr_BMI28_spear`
+  )
+names(exp_corr_BMI28_dt_all) <- str_replace_all(names(exp_corr_BMI28_dt_all), "_corr_BMI28_spear", "")
+
+exp_corr_BMI28_dt_pVal_all <-
+  full_results %>% dplyr::select(
+    Age_pVal_BMI28_spear,
+    BMI_pVal_BMI28_spear,
+    `Pain duration_pVal_BMI28_spear`,
+    `FM duration_pVal_BMI28_spear`,
+    `VAS avg_pVal_BMI28_spear`,
+    `VAS max_pVal_BMI28_spear`,
+    `VAS min_pVal_BMI28_spear`,
+    `VAS now_pVal_BMI28_spear`,
+    FIQ_pVal_BMI28_spear,
+    `HAD A_pVal_BMI28_spear`,
+    `HAD D_pVal_BMI28_spear`,
+    `SF-36 PCS_pVal_BMI28_spear`,
+    `SF-36 MCS_pVal_BMI28_spear`,
+    `MFI GF_pVal_BMI28_spear`,
+    PSQI_pVal_BMI28_spear,
+    `PPT avg_pVal_BMI28_spear`,
+    CPM_pVal_BMI28_spear,
+    `IgG+SGC%_pVal_BMI28_spear`
+  )
+
+
+exp_corr_BMI28_heatmap_all <- correlation_heatmap(
+  corr = exp_corr_BMI28_dt_all,
+  pVal = exp_corr_BMI28_dt_pVal_all,
+  title_name = "FM",
+  myColor = myColor,
+  palettelength = 300,
+  font_size = 8,
+  legend = T,
+  clustering = F,
+  annotation = ha
+)
+
+exp_corr_BMI28_heatmap_all
+
+save_ComplexHeatmap_png(
+  exp_corr_BMI28_heatmap_all, 
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "correlation/metadata/",
+    folder,
+    "/BMI_28/FM_BMI28_all.png"
+  ),
+  width = 19,
+  height = 45,
+  units="cm",
+  res = 600
+)
+```
+
+#### Filtered compounds
+
+```{r}
+exp_corr_BMI28_dt_filt <-
+  full_results_VIP_filt %>% dplyr::select(
+    `Pain duration_corr_BMI28_spear`,
+    `FM duration_corr_BMI28_spear`,
+    `VAS avg_corr_BMI28_spear`,
+    `VAS max_corr_BMI28_spear`,
+    FIQ_corr_BMI28_spear,
+    `HAD A_corr_BMI28_spear`,
+    `HAD D_corr_BMI28_spear`,
+    `SF-36 PCS_corr_BMI28_spear`,
+    `SF-36 MCS_corr_BMI28_spear`,
+    `MFI GF_corr_BMI28_spear`,
+    PSQI_corr_BMI28_spear,
+    `PPT avg_corr_BMI28_spear`,
+    CPM_corr_BMI28_spear,
+    `IgG+SGC%_corr_BMI28_spear`
+  )
+names(exp_corr_BMI28_dt_filt) <- str_replace_all(names(exp_corr_BMI28_dt_filt), "_corr_BMI28_spear", "")
+
+exp_corr_BMI28_dt_pVal_filt <-
+  full_results_VIP_filt %>% dplyr::select(
+    `Pain duration_pVal_BMI28_spear`,
+    `FM duration_pVal_BMI28_spear`,
+    `VAS avg_pVal_BMI28_spear`,
+    `VAS max_pVal_BMI28_spear`,
+    FIQ_pVal_BMI28_spear,
+    `HAD A_pVal_BMI28_spear`,
+    `HAD D_pVal_BMI28_spear`,
+    `SF-36 PCS_pVal_BMI28_spear`,
+    `SF-36 MCS_pVal_BMI28_spear`,
+    `MFI GF_pVal_BMI28_spear`,
+    PSQI_pVal_BMI28_spear,
+    `PPT avg_pVal_BMI28_spear`,
+    CPM_pVal_BMI28_spear,
+    `IgG+SGC%_pVal_BMI28_spear`
+  )
+
+exp_corr_BMI28_heatmap_filt <- correlation_heatmap(
+  corr = exp_corr_BMI28_dt_filt,
+  pVal = exp_corr_BMI28_dt_pVal_filt,
+  title_name = "FM",
+  myColor = myColor,
+  palettelength = 300,
+  font_size = 8,
+  clustering = F,
+  legend = T,
+  annotation = ha_filt
+)
+
+exp_corr_BMI28_heatmap_filt
+
+save_ComplexHeatmap_png(
+  exp_corr_BMI28_heatmap_filt,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "correlation/metadata/",
+    folder,
+    "/BMI_28/FM_BMI28_filt.png"
+  ),
+  width = 18,
+  height = 16,
+  units="cm",
+  res = 600
+)
+```
+
+
+## HC
+
+### BMI < 28
+#### All compounds
+```{r}
+exp_corr_dt_HC_BMI28_all <-
+  full_results %>% dplyr::select(
+    Age_corr_HC_BMI28_spear,
+    BMI_corr_HC_BMI28_spear,
+    `VAS avg_corr_HC_BMI28_spear`,
+    `VAS max_corr_HC_BMI28_spear`,
+    `VAS min_corr_HC_BMI28_spear`,
+    `VAS now_corr_HC_BMI28_spear`,
+    `HAD A_corr_HC_BMI28_spear`,
+    `HAD D_corr_HC_BMI28_spear`,
+    `SF-36 PCS_corr_HC_BMI28_spear`,
+    `SF-36 MCS_corr_HC_BMI28_spear`,
+    `MFI GF_corr_HC_BMI28_spear`,
+    PSQI_corr_HC_BMI28_spear,
+    `PPT avg_corr_HC_BMI28_spear`,
+    CPM_corr_HC_BMI28_spear,
+    `IgG+SGC%_corr_HC_BMI28_spear`,
+  )
+names(exp_corr_dt_HC_BMI28_all) <- str_replace_all(names(exp_corr_dt_HC_BMI28_all), "_corr_HC_BMI28_spear", "")
+
+exp_corr_dt_HC_BMI28_pVal_all <-
+  full_results %>% dplyr::select(
+    Age_pVal_HC_BMI28_spear,
+    BMI_pVal_HC_BMI28_spear,
+    `VAS avg_pVal_HC_BMI28_spear`,
+    `VAS max_pVal_HC_BMI28_spear`,
+    `VAS min_pVal_HC_BMI28_spear`,
+    `VAS now_pVal_HC_BMI28_spear`,
+    `HAD A_pVal_HC_BMI28_spear`,
+    `HAD D_pVal_HC_BMI28_spear`,
+    `SF-36 PCS_pVal_HC_BMI28_spear`,
+    `SF-36 MCS_pVal_HC_BMI28_spear`,
+    `MFI GF_pVal_HC_BMI28_spear`,
+    PSQI_pVal_HC_BMI28_spear,
+    `PPT avg_pVal_HC_BMI28_spear`,
+    CPM_pVal_HC_BMI28_spear,
+    `IgG+SGC%_pVal_HC_BMI28_spear`,
+  )
+
+exp_corr_HC_heatmap_all <- correlation_heatmap(
+  corr = exp_corr_dt_HC_BMI28_all,
+  pVal = exp_corr_dt_HC_BMI28_pVal_all,
+  title_name = "HC",
+  myColor = myColor,
+  palettelength = 300,
+  legend = T,
+  clustering = F,
+  font_size = 8,
+  annotation = ha
+)
+
+exp_corr_HC_heatmap_all
+
+save_ComplexHeatmap_png(
+  exp_corr_HC_heatmap_all,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "correlation/metadata/",
+    folder,
+    "/BMI_28/HC_BMI28_all.png"
+  ),
+  width = 19,
+  height = 45,
+  units="cm",
+  res = 600
+)
+```
+
+#### Filtered compounds
+
+```{r}
+exp_corr_dt_HC_BMI28_filt <-
+  full_results_VIP_filt %>% dplyr::select(
+    `VAS avg_corr_HC_BMI28_spear`,
+    `VAS max_corr_HC_BMI28_spear`,
+    `HAD A_corr_HC_BMI28_spear`,
+    `HAD D_corr_HC_BMI28_spear`,
+    `SF-36 PCS_corr_HC_BMI28_spear`,
+    `SF-36 MCS_corr_HC_BMI28_spear`,
+    `MFI GF_corr_HC_BMI28_spear`,
+    PSQI_corr_HC_BMI28_spear,
+    `PPT avg_corr_HC_BMI28_spear`,
+    CPM_corr_HC_BMI28_spear,
+    `IgG+SGC%_corr_HC_BMI28_spear`
+  )
+names(exp_corr_dt_HC_BMI28_filt) <- str_replace_all(names(exp_corr_dt_HC_BMI28_filt), "_corr_HC_BMI28_spear", "")
+
+exp_corr_dt_HC_BMI28_pVal_filt <-
+  full_results_VIP_filt %>% dplyr::select(
+    `VAS avg_pVal_HC_BMI28_spear`,
+    `VAS max_pVal_HC_BMI28_spear`,
+    `HAD A_pVal_HC_BMI28_spear`,
+    `HAD D_pVal_HC_BMI28_spear`,
+    `SF-36 PCS_pVal_HC_BMI28_spear`,
+    `SF-36 MCS_pVal_HC_BMI28_spear`,
+    `MFI GF_pVal_HC_BMI28_spear`,
+    PSQI_pVal_HC_BMI28_spear,
+    `PPT avg_pVal_HC_BMI28_spear`,
+    CPM_pVal_HC_BMI28_spear,
+    `IgG+SGC%_pVal_HC_BMI28_spear`,
+  )
+
+exp_corr_HC_heatmap_filt <- correlation_heatmap(
+  corr = exp_corr_dt_HC_BMI28_filt,
+  pVal = exp_corr_dt_HC_BMI28_pVal_filt,
+  title_name = "HC",
+  myColor = myColor,
+  palettelength = 300,
+  font_size = 8,
+  legend = T,
+  clustering = F,
+  annotation = ha_filt
+)
+
+exp_corr_HC_heatmap_filt
+
+save_ComplexHeatmap_png(
+  exp_corr_HC_heatmap_filt,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "correlation/metadata/",
+    folder,
+    "/BMI_28/HC_BMI28_filt.png"
+  ),
+  width = 14,
+  height = 15,
+  units="cm",
+  res = 600
+)
+```
+
+
+# Ratios/sums of amino acids
+
+```{r}
+# Non-adjusted values
+nonlog2_dt <- allData %>% dplyr::filter (BMI < 28)
+nonlog2_dt <- nonlog2_dt[,-which(!names(allData) %in% full_results$FeatureIndex & !names(allData) %in% names(metadata_filt))]
+nonlog2_dt[, 1:num_comp] <-
+  apply(nonlog2_dt[, 1:num_comp], 2, function(x) {
+    2^x
+  })
+```
+
+## Tryptophan metabolism
+```{r}
+Summarized_df <-
+  nonlog2_dt %>% dplyr::mutate(
+    `Kyn/Trp` = log2(`L-Kynurenine` /  Tryptophan),
+    `QuinA/KynA` = log2(`Quinolinic acid` / `L-Kynurenine`),
+    `5-HTrp/Trp` = log2(`5-Hydroxytryptophan`/ Tryptophan),
+    `Ind/Trp` = log2(Indole / Tryptophan))
+
+Summarized_df <- Summarized_df[,-c(1:num_comp)] # Keep only ratios and sums
+Summarized_df <- Summarized_df[, c(which(!names(Summarized_df) %in% c(names(metadata_reformat), "Batch", "binding")), which(names(Summarized_df) %in% c(names(metadata_reformat), "Batch", "binding")))]
+num_sum_rat <- length(which(!names(Summarized_df) %in% c(names(metadata_reformat), "Batch", "binding")))
+```
+
+## Comparision of sums and ratios
+```{r}
+FM_HC_ratios_res_BMI28 <- model_FM_HC(dt = Summarized_df, range = 1:num_sum_rat)
+names(FM_HC_ratios_res_BMI28)[which(names(FM_HC_ratios_res_BMI28) != "FeatureIndex")] <- paste0(names(FM_HC_ratios_res_BMI28)[which(names(FM_HC_ratios_res_BMI28) != "FeatureIndex")], "_BMI28")
+FM_sev_ratios_res_BMI28 <- model_FM_severity(dt = Summarized_df, range = 1:num_sum_rat) %>% mutate(pVal_anova_FDR = p.adjust(pVal_anova, method = "fdr"))
+names(FM_sev_ratios_res_BMI28)[which(names(FM_sev_ratios_res_BMI28) != "FeatureIndex")] <- paste0(names(FM_sev_ratios_res_BMI28)[which(names(FM_sev_ratios_res_BMI28) != "FeatureIndex")], "_BMI28")
+
+Summarized_df$binding <- NA
+Summarized_df[Summarized_df$`IgG+SGC%`<50, "binding"] <- "Low IgG+SGC%"
+Summarized_df[Summarized_df$`IgG+SGC%`>=50, "binding"] <- "High IgG+SGC%"
+Summarized_df$binding <- factor(Summarized_df$binding, levels = c("Low IgG+SGC%", "High IgG+SGC%"))
+pair_SGC_ratios_BMI28 <- model_SGC(dt = Summarized_df %>% dplyr::filter(FM1_HC0 == 1), range = 1:num_sum_rat) %>% mutate(pVal_SGC_FDR = p.adjust(pVal_SGC, method = "fdr"))
+names(pair_SGC_ratios_BMI28)[which(names(pair_SGC_ratios_BMI28) != "FeatureIndex")] <- paste0(names(pair_SGC_ratios_BMI28)[which(names(pair_SGC_ratios_BMI28) != "FeatureIndex")], "_BMI28")
+FM_HC_ratios_res_BMI28$pVal_FM_HC_BMI28 <- sapply(FM_HC_ratios_res_BMI28[, "pVal_FM_HC_BMI28"], function(x) format_pVal(x))
+
+write_xlsx(list("FM - HC" = FM_HC_ratios_res_BMI28, "FM severity" = FM_sev_ratios_res_BMI28, "IgG+SGC%" = pair_SGC_ratios_BMI28), path = paste0(params$workingDir, params$outputDir, "tables/ratio_lm_res.xlsx"))
+```
+
+## Correlate quotes to clinical data
+```{r}
+if(adjusted == 1){
+  Summarized_df_adj <- adj_age_bmi(Summarized_df, range = 1:num_sum_rat)
+} else if(adjusted == 0){
+  Summarized_df_adj <- Summarized_df
+}
+
+# FM
+corrs_sum_FM_spear <-
+  correlation(
+    correlating_factors,
+    num_feat = num_sum_rat,
+    Summarized_df_adj %>% dplyr::filter(FM1_HC0 == 1),
+    correlation_method = "spearman"
+  )
+corr_sum_FM_spear <- corrs_sum_FM_spear[["corr"]]
+corr_sum_FM_spear_pVal <- corrs_sum_FM_spear[["pVal"]]
+```
+
+### Plot scatterplot correlations
+#### Metabolites
+```{r}
+figA <-  ggplot(data = dt_adj_BMI28,
+                aes(
+                  x = `VAS avg`,
+                  y = `5-Hydroxyindole-3-Acetic Acid`,
+                  color = as.factor(FM1_HC0)
+                )) +
+  theme_bw() +
+  labs(title = "5-HIAA", y = "Normalized conc.") +
+  theme(
+    axis.title = element_text(size = 18),
+    axis.text.y = element_text(size = 14),
+    axis.text.x = element_text(size = 20),
+    plot.title = element_text(size = 20, face = "bold")
+  ) +
+  geom_point() +
+  stat_smooth(method = "lm",
+              formula = y ~ x,
+              geom = "smooth") +
+  stat_cor(method = "spearman",
+           label.y = c(1.3, 1.15),
+           aes(label = paste0(
+             c("HC: ", "FM: "), ..r.label.., "~`,`~ ", ..p.label..
+           ))) + scale_color_manual(values = c("#2111B6", "#b4000a"))
+
+figB <-  ggplot(data = dt_adj_BMI28, aes(
+  x = `HAD D`,
+  y = `Kynurenic acid`,
+  color = as.factor(FM1_HC0)
+)) +
+  theme_bw() +
+  labs(title = "Kynurenic acid", y = "Normalized conc.") +
+  theme(
+    axis.title = element_text(size = 18),
+    axis.text.y = element_text(size = 14),
+    axis.text.x = element_text(size = 20),
+    plot.title = element_text(size = 20, face = "bold")
+  ) +
+  geom_point() +
+  stat_smooth(method = "lm",
+              formula = y ~ x,
+              geom = "smooth") +
+  stat_cor(method = "spearman",
+           label.y = c(-2, -2.7),
+           aes(label = paste0(
+             c("HC: ", "FM: "), ..r.label.., "~`,`~ ", ..p.label..
+           ))) + scale_color_manual(values = c("#2111B6", "#b4000a"))
+
+figC <-
+  ggplot(data = dt_adj_BMI28, aes(
+    x = `VAS avg`,
+    y = `L-Kynurenine`,
+    color = as.factor(FM1_HC0)
+  )) +
+  theme_bw() +
+  labs(title = "Kynurenine", y = "Normalized conc.") +
+  theme(
+    axis.title = element_text(size = 18),
+    axis.text.y = element_text(size = 14),
+    axis.text.x = element_text(size = 20),
+    plot.title = element_text(size = 20, face = "bold")
+  ) +
+  geom_point() +
+  stat_smooth(method = "lm",
+              formula = y ~ x,
+              geom = "smooth") +
+  stat_cor(method = "spearman",
+           label.y = c(1.3, 1.15),
+           aes(label = paste0(
+             c("HC: ", "FM: "), ..r.label.., "~`,`~ ", ..p.label..
+           ))) + scale_color_manual(values = c("#2111B6", "#b4000a"))
+figD <-
+  ggplot(data = dt_adj_BMI28, aes(
+    x = `HAD D`,
+    y = `L-Kynurenine`,
+    color = as.factor(FM1_HC0)
+  )) +
+  theme_bw() +
+  labs(title = "Kynurenine", y = "Normalized conc.") +
+  theme(
+    axis.title = element_text(size = 18),
+    axis.text.y = element_text(size = 14),
+    axis.text.x = element_text(size = 20),
+    plot.title = element_text(size = 20, face = "bold")
+  ) +
+  geom_point() +
+  stat_smooth(method = "lm",
+              formula = y ~ x,
+              geom = "smooth") +
+  stat_cor(method = "spearman",
+           label.y = c(1.3, 1.15),
+           aes(label = paste0(
+             c("HC: ", "FM: "), ..r.label.., "~`,`~ ", ..p.label..
+           ))) + scale_color_manual(values = c("#2111B6", "#b4000a"))
+
+comb_fig <-
+  ggarrange(
+    figA,
+    figB,
+    figC,
+    figD,
+    nrow = 2,
+    ncol = 2,
+    common.legend = T,
+    legend = "none"
+  )
+comb_fig
+ggsave(
+  filename = "posterfig.png",
+  plot = comb_fig,
+  device = "png",
+  path = paste0(params$workingDir, params$outputDir, "poster/"),
+  width = 25,
+  height = 17,
+  units = "cm"
+)
+```
+
+
+#### Ratios
+```{r}
+ggplot(data = Summarized_df_adj, aes(x = `VAS avg`, y = `Kyn/Trp`, color = as.factor(FM1_HC0))) +
+  theme_bw() +
+  labs(title = "FM and HC, divided") +
+  geom_point() +
+  stat_smooth(method = "lm",
+              formula = y ~ x,
+              geom = "smooth") +
+  stat_cor(method = "spearman", aes(label = paste0(
+    c("HC: ", "FM: "), ..r.label.., "~`,`~ ", ..p.label..
+  ))) + scale_color_manual(values = c("#2111B6", "#b4000a"))
+
+ggplot(data = Summarized_df_adj, aes(x = `HAD D`, y = `QuinA/KynA`, color = as.factor(FM1_HC0))) +
+  theme_bw() +
+  labs(title = "FM and HC, divided") +
+  geom_point() +
+  stat_smooth(method = "lm",
+              formula = y ~ x,
+              geom = "smooth") +
+  stat_cor(method = "spearman", aes(label = paste0(
+    c("HC: ", "FM: "), ..r.label.., "~`,`~ ", ..p.label..
+  ))) + scale_color_manual(values = c("#2111B6", "#b4000a"))
+
+ggplot(data = Summarized_df_adj, aes(x = `HAD D`, y = `QuinA/KynA`, color = as.factor(FM1_HC0))) +
+  theme_bw() +
+  labs(title = "FM and HC, divided") +
+  geom_point() +
+  stat_smooth(method = "lm",
+              formula = y ~ x,
+              geom = "smooth") +
+  stat_cor(method = "spearman", aes(label = paste0(
+    c("HC: ", "FM: "), ..r.label.., "~`,`~ ", ..p.label..
+  ))) + scale_color_manual(values = c("#2111B6", "#b4000a"))
+
+ggplot(data = Summarized_df_adj, aes(x = `HAD D`, y = `Kyn/Trp`, color = as.factor(FM1_HC0))) +
+  theme_bw() +
+  labs(title = "FM and HC, divided") +
+  geom_point() +
+  stat_smooth(method = "lm",
+              formula = y ~ x,
+              geom = "smooth") +
+  stat_cor(method = "spearman", aes(label = paste0(
+    c("HC: ", "FM: "), ..r.label.., "~`,`~ ", ..p.label..
+  ))) + scale_color_manual(values = c("#2111B6", "#b4000a"))
+```
+
+### Plot heatmap correlations
+#### FM
+```{r}
+order_df_with_ratios <- read_xlsx(path = paste0(params$workingDir, params$outputDir, "tables/results_order.xlsx"), sheet = "With ratios")
+
+names(corr_sum_FM_spear_pVal) <- paste0(names(corr_sum_FM_spear_pVal), "_pVal_BMI28_spear")
+
+combined_sum_corr <- rbind(exp_corr_BMI28_dt_filt, corr_sum_FM_spear %>% dplyr::select(names(exp_corr_BMI28_dt_filt)))
+combined_sum_corr$Abbreviation <- rownames(combined_sum_corr)
+combined_sum_corr <- combined_sum_corr[order(match(combined_sum_corr$Abbreviation, order_df_with_ratios$Abbreviation)),] %>% dplyr::select(-Abbreviation)
+combined_sum_pVal <- rbind(exp_corr_BMI28_dt_pVal_filt, corr_sum_FM_spear_pVal %>% dplyr::select(names(exp_corr_BMI28_dt_pVal_filt)))
+combined_sum_pVal$Abbreviation <- rownames(combined_sum_pVal)
+combined_sum_pVal <- combined_sum_pVal[order(match(combined_sum_pVal$Abbreviation, order_df_with_ratios$Abbreviation)),] %>% dplyr::select(-Abbreviation)
+# Add class for heatmap
+ann_dt_ratio <-
+  data.frame(
+    "Abbreviation" = full_results_VIP_filt$Abbreviation,
+    "Class" = full_results_VIP_filt$Class,
+    row.names = full_results_VIP_filt$Abbreviation
+  )
+ann_dt_ratio <- rbind(ann_dt_ratio, data.frame(Abbreviation = rownames(corr_sum_FM_spear), Class = "Trp ratio"))
+ann_dt_ratio <- ann_dt_ratio[order(match(ann_dt_ratio$Abbreviation, order_df_with_ratios$Abbreviation)), ]
+ann_dt_ratio$Class <-
+  factor(
+    ann_dt_ratio$Class,
+    levels = unique(ann_dt_ratio$Class)
+  )
+
+
+col_row_ratio <- all_colors[1:length(unique(ann_dt_ratio$Class))]
+names(col_row_ratio) = sort(unique(ann_dt_ratio$Class))
+ha_ratio <-
+  rowAnnotation(
+    df = ann_dt_ratio %>% dplyr::select(Class),
+    col = list(Class = col_row_ratio),
+    annotation_name_gp = gpar(fontsize = 8),
+    annotation_name_rot = 315,
+    gp = gpar(col = "#8E8E8E"),
+    annotation_legend_param = list(Class = list(
+      legend_height = unit(3, "cm"),
+      labels_gp = gpar(fontsize = 0.8*8),
+      title_gp = gpar(fontsize = 8)
+    ))
+  )
+
+corr_sum_heatmap <- correlation_heatmap(
+  corr = combined_sum_corr,
+  pVal = combined_sum_pVal,
+  title_name = "FM",
+  myColor = myColor,
+  palettelength = 300,
+  font_size = 8,
+  legend = T,
+  clustering = F,
+  annotation = ha_ratio
+)
+
+corr_sum_heatmap
+
+save_ComplexHeatmap_png(
+  corr_sum_heatmap,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "correlation/metadata/",
+    folder,
+    "/BMI_28/FM_sum_ratios_BMI28.png"
+  ),
+  width = 16,
+  height = 16,
+  units="cm",
+  res = 600
+)
+```
+
+
+# Correlation of metabolites
+## FM
+```{r}
+dt_adj_BMI28_FM <- dt_adj_BMI28 %>% dplyr::filter(FM1_HC0 == "1")
+metabolite_corr_FM <- rcorr(as.matrix(dt_adj_BMI28_FM[,1:num_comp]), type="spearman")
+metabolite_corr_FM$P[is.na(metabolite_corr_FM$P)] = -1
+metabolite_corr_FM$r[metabolite_corr_FM$r == 1] = 0
+
+
+myBreaks <-
+  c(seq(-1,
+        0,
+        length.out = ceiling(palettelength / 2) + 1),
+    seq(1 / palettelength,
+        1,
+        length.out = floor(palettelength / 2)-1))
+
+clust_metabolite_FM <-
+  pvclust(
+    t(metabolite_corr_FM$r),
+    method.hclust = "ward.D2",
+    method.dist = "euclidean",
+    parallel = TRUE,
+    nboot = 1000,
+    quiet = TRUE
+  )
+
+# Add class for heatmap
+## Class
+annotation_col <-
+  right_join(data.frame("FeatureIndex" = names(dt_adj_BMI28[,1:num_comp])
+  ), full_results %>% dplyr::select(FeatureIndex, Class), by = "FeatureIndex")
+
+annotation_col$Class <-
+  factor(
+    annotation_col$Class,
+    levels = sort(unique(annotation_col$Class)))
+rownames(annotation_col) <- annotation_col$FeatureIndex
+col_row <- all_colors[1:length(unique(annotation_col$Class))]
+
+names(col_row) = sort(unique(annotation_col$Class))
+
+
+colA <-
+  HeatmapAnnotation(
+    df = annotation_col %>% dplyr::select(Class),
+    which = "column",
+    col = list(Class = col_row),
+    annotation_name_gp = gpar(fontsize = 8),
+    gp = gpar(col = "#8E8E8E"),
+    annotation_legend_param = list(Class = list(
+      legend_height = unit(3, "cm"),
+      labels_gp = gpar(fontsize = 8),
+      title_gp = gpar(fontsize = 8)
+    ))
+  )
+
+rowA <-
+  HeatmapAnnotation(
+    df = annotation_col %>% dplyr::select(Class),
+    which = "row",
+    col = list(Class = col_row),
+    annotation_name_gp = gpar(fontsize = 8),
+    gp = gpar(col = "#8E8E8E"),
+    show_legend = F
+  )
+## Method
+method_col <-
+  right_join(data.frame("FeatureIndex" = names(dt_adj_BMI28[,1:num_comp])
+  ), full_results %>% dplyr::select(FeatureIndex, Method), by = "FeatureIndex")
+
+method_col$Method <-
+  factor(
+    method_col$Method,
+    levels = sort(unique(method_col$Method)))
+rownames(method_col) <- method_col$FeatureIndex
+col_method <-
+  c("#FFFFFF",
+    "#000000")
+
+names(col_method) = sort(unique(method_col$Method))
+methodA <-
+  HeatmapAnnotation(
+    df = method_col %>% dplyr::select(Method),
+    which = "col",
+    col = list(Method = col_method),
+    annotation_name_gp = gpar(fontsize = 8),
+    gp = gpar(col = "#8E8E8E"),
+    annotation_legend_param = list(Method = list(
+      legend_height = unit(3, "cm"),
+      labels_gp = gpar(fontsize = 8),
+      title_gp = gpar(fontsize = 8)
+    ))
+  )
+
+metabolite_corr_heatmap_FM <-
+  ComplexHeatmap::pheatmap(
+    metabolite_corr_FM$r,
+    column_title = "FM",
+    column_title_gp = gpar(fontsize = 12, fontface = "bold"),
+    fontsize_col = gpar(fontsize = 5),
+    fontsize_row = gpar(fontsize = 5),
+    fontsize_number = gpar(fontsize = 3),
+    cluster_rows = clust_metabolite_FM$hclust,
+    cluster_cols = clust_metabolite_FM$hclust,
+    right_annotation = rowA,
+    bottom_annotation = methodA,
+    breaks = myBreaks,
+    color = myColor,
+    border_color = "#8E8E8E",
+    number_color = "black",
+    display_numbers = matrix(
+      ifelse(
+        metabolite_corr_FM$P < 0.05 &
+          metabolite_corr_FM$P >= 0,
+        "*",
+        ""
+      ),
+      nrow(metabolite_corr_FM$P)
+    ),
+    heatmap_legend_param = list(
+      fontsize_number = 7,
+      labels_gp = gpar(fontsize = 7),
+      legend_height = unit(2, "cm"),
+      title = "r"
+    )
+  )
+
+metabolite_corr_heatmap_FM
+
+save_ComplexHeatmap_png(
+  metabolite_corr_heatmap_FM,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "correlation/metadata/",
+    folder,
+    "/BMI_28/metabolite_correlations_FM.png"
+  ),
+  width = 50,
+  height = 50,
+  units="cm",
+  res = 300
+)
+```
+
+## HC 
+```{r}
+dt_adj_BMI28_HC <- dt_adj_BMI28 %>% dplyr::filter(FM1_HC0 == "0")
+metabolite_corr_HC <- rcorr(as.matrix(dt_adj_BMI28_HC[,1:num_comp]), type="spearman")
+metabolite_corr_HC$P[is.na(metabolite_corr_HC$P)] = -1
+metabolite_corr_HC$r[metabolite_corr_HC$r == 1] = 0
+
+
+myBreaks <-
+  c(seq(-1,
+        0,
+        length.out = ceiling(palettelength / 2) + 1),
+    seq(1 / palettelength,
+        1,
+        length.out = floor(palettelength / 2)-1))
+
+# clust_metabolite_HC <-
+#   pvclust(
+#     t(metabolite_corr_HC$r),
+#     method.hclust = "ward.D2",
+#     method.dist = "euclidean",
+#     parallel = TRUE,
+#     nboot = 1000,
+#     quiet = TRUE
+#   )
+
+# Add class for heatmap
+## Class
+annotation_col <-
+  right_join(data.frame("FeatureIndex" = names(dt_adj_BMI28[,1:num_comp])
+  ), full_results %>% dplyr::select(FeatureIndex, Class), by = "FeatureIndex")
+
+annotation_col$Class <-
+  factor(
+    annotation_col$Class,
+    levels = sort(unique(annotation_col$Class)))
+rownames(annotation_col) <- annotation_col$FeatureIndex
+col_row <- all_colors[1:length(unique(annotation_col$Class))]
+
+names(col_row) = sort(unique(annotation_col$Class))
+
+
+colA <-
+  HeatmapAnnotation(
+    df = annotation_col %>% dplyr::select(Class),
+    which = "column",
+    col = list(Class = col_row),
+    annotation_name_gp = gpar(fontsize = 8),
+    gp = gpar(col = "#8E8E8E"),
+    annotation_legend_param = list(Class = list(
+      legend_height = unit(3, "cm"),
+      labels_gp = gpar(fontsize = 8),
+      title_gp = gpar(fontsize = 8)
+    ))
+  )
+
+rowA <-
+  HeatmapAnnotation(
+    df = annotation_col %>% dplyr::select(Class),
+    which = "row",
+    col = list(Class = col_row),
+    annotation_name_gp = gpar(fontsize = 8),
+    gp = gpar(col = "#8E8E8E"),
+    show_legend = F
+  )
+## Method
+method_col <-
+  right_join(data.frame("FeatureIndex" = names(dt_adj_BMI28[,1:num_comp])
+  ), full_results %>% dplyr::select(FeatureIndex, Method), by = "FeatureIndex")
+
+method_col$Method <-
+  factor(
+    method_col$Method,
+    levels = sort(unique(method_col$Method)))
+rownames(method_col) <- method_col$FeatureIndex
+col_method <-
+  c("#FFFFFF",
+    "#000000")
+
+names(col_method) = sort(unique(method_col$Method))
+methodA <-
+  HeatmapAnnotation(
+    df = method_col %>% dplyr::select(Method),
+    which = "col",
+    col = list(Method = col_method),
+    annotation_name_gp = gpar(fontsize = 8),
+    gp = gpar(col = "#8E8E8E"),
+    annotation_legend_param = list(Method = list(
+      legend_height = unit(3, "cm"),
+      labels_gp = gpar(fontsize = 8),
+      title_gp = gpar(fontsize = 8)
+    ))
+  )
+
+metabolite_corr_heatmap_HC <-
+  ComplexHeatmap::pheatmap(
+    metabolite_corr_HC$r,
+    column_title = "HC",
+    column_title_gp = gpar(fontsize = 12, fontface = "bold"),
+    fontsize_col = gpar(fontsize = 5),
+    fontsize_row = gpar(fontsize = 5),
+    fontsize_number = gpar(fontsize = 3),
+    cluster_rows = clust_metabolite_FM$hclust,
+    cluster_cols = clust_metabolite_FM$hclust,
+    right_annotation = rowA,
+    bottom_annotation = methodA,
+    breaks = myBreaks,
+    color = myColor,
+    border_color = "#8E8E8E",
+    number_color = "black",
+    display_numbers = matrix(
+      ifelse(
+        metabolite_corr_HC$P < 0.05 &
+          metabolite_corr_HC$P >= 0,
+        "*",
+        ""
+      ),
+      nrow(metabolite_corr_HC$P)
+    ),
+    heatmap_legend_param = list(
+      fontsize_number = 7,
+      labels_gp = gpar(fontsize = 7),
+      legend_height = unit(2, "cm"),
+      title = "r"
+    )
+  )
+
+metabolite_corr_heatmap_HC
+
+save_ComplexHeatmap_png(
+  metabolite_corr_heatmap_HC,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "correlation/metadata/",
+    folder,
+    "/BMI_28/metabolite_correlations_HC.png"
+  ),
+  width = 50,
+  height = 50,
+  units="cm",
+  res = 300
+)
+```
+
+
+# Pathway analysis
+```{r}
+pw_res <- read.csv(paste0(params$workingDir, params$outputDir, "Pathway analysis/VIP>1/pathway_results.csv"), check.names = F)
+names(pw_res)[1] <- "Pathway"
+
+pw_figure <-
+  ggplot(data = pw_res, aes(x = Impact, y = `-log10(p)`, label = Pathway)) +
+  geom_point(aes(size = Impact, color = `-log10(p)`)) +
+  theme_bw() +
+  scale_colour_gradient(low = "#E69F00", high = "#b4000a") +
+  geom_label_repel(
+    data = pw_res %>% dplyr::filter(`Raw p` < 0.05),
+    color = "black",
+    min.segment.length = 0,
+    box.padding = 0.5,
+    point.padding = 0.5,
+    max.overlaps = Inf,
+    size = 2
+  ) + xlim(0, 0.55) + ylim(0, 5.5) + labs(y = bquote(-Log[10]~"(P)"), color = bquote(-Log[10]~"(P)"))
+
+ggsave(
+  filename = "pw_figure.png",
+  plot = pw_figure,
+  device = "png",
+  path = paste0(params$workingDir, params$outputDir, "Pathway analysis/VIP>1/"),
+  width = 19,
+  height = 16,
+  units = "cm",
+  dpi = 300
+)
+
+
+pw_figure
+```
+
+# Publication
+## Figures
+```{r}
+ggsave(
+  filename = "Figure1.tiff",
+  plot = pw_figure,
+  device = "tiff",
+  path = paste0(params$workingDir, params$outputDir, "publication"),
+  width = 19,
+  height = 16,
+  units = "cm",
+  dpi = 300
+)
+
+ggsave(
+    filename = "Figure2.tiff",
+    plot = vulcanoID_FM_HC_BMI28,
+    width = 140,
+    height = 190,
+    units = "mm",
+    device = "tiff",
+    path = paste0(params$workingDir, params$outputDir, "publication")
+  )
+
+corr_sum_heatmap_publ <- correlation_heatmap(
+  corr = combined_sum_corr,
+  pVal = combined_sum_pVal,
+  title_name = NULL,
+  myColor = myColor,
+  palettelength = 300,
+  font_size = 8,
+  legend = T,
+  clustering = F,
+  annotation = ha_ratio
+)
+
+
+save_ComplexHeatmap_tiff(
+  corr_sum_heatmap_publ,
+  filename = paste0(
+    params$workingDir,
+    params$outputDir,
+    "publication/figure4.tiff"
+  ),
+  width = 16,
+  height = 16,
+  units="cm",
+  res = 600
+)
+
+```
+
+## Tables
+```{r}
+# Table 1
+table1 <-
+  metadata_df_publ[, c(1, which(names(metadata_df_publ) %in% c("HC", "FM", "FM vs. HC")))]
+names(table1)[1] <- "Parameter"
+table1 <-
+  table1[match(
+    table1$Parameter,
+    c(
+      "Samples",
+      "Age",
+      "BMI",
+      "Pain duration",
+      "FM duration",
+      "VAS avg",
+      "VAS max",
+      "FIQ",
+      "HAD A",
+      "HAD D",
+      "SF-36 PCS",
+      "SF-36 MCS",
+      "MFI GF",
+      "PSQI",
+      "PPT avg",
+      "CPM",
+      "IgG+SGC%"
+    )
+  ),]
+table1$Parameter <-
+  c(
+    "Samples (n)",
+    "Age (years)",
+    "BMI (kg/m2)",
+    "Pain duration (months)",
+    "FM duration (months)",
+    "VAS avg (mm)",
+    "VAS max (mm)",
+    "FIQ",
+    "HAD A",
+    "HAD D",
+    "SF-36 PCS",
+    "SF-36 MCS",
+    "MFI GF",
+    "PSQI",
+    "PPT avg (kPa)",
+    "CPM",
+    "IgG+SGC% (%)"
+  )
+
+table1 <- table1 %>% dplyr::rename(P = `FM vs. HC`) %>% dplyr::select(Parameter, HC, FM, P)
+
+write_xlsx(table1, path = paste0(params$workingDir, params$outputDir, "publication/table1.xlsx"))
+
+# Table 2 
+write_xlsx(table_cleaned, path = paste0(params$workingDir, params$outputDir, "publication/table2.xlsx"))
+
+```
+
